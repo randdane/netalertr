@@ -403,8 +403,7 @@ compare until this is done.
 6. 🛑 **Backup.** `cd /opt/homelab/stacks/backup && docker compose up -d --force-recreate`,
    then `ssh homelab 'cd /opt/homelab && ~/.local/bin/uv run scripts/check_backups.py'`.
 7. 🛑 **Kuma.** Add the monitor, by container name over `edge`, at
-   `http://netalertr:8080/health` with the bearer header. Read `stacks/uptime-kuma/README.md`
-   first, and confirm how the token is stored. Then
+   `http://netalertr:8080/`, with no token, as the spec says. Then
    `ssh homelab 'cd /opt/homelab && ~/.local/bin/uv run scripts/check_monitors.py'`.
 8. `ssh homelab 'cd /opt/homelab && ~/.local/bin/uv run scripts/status.py --capture && ~/.local/bin/uv run scripts/status.py'`.
    Read the table.

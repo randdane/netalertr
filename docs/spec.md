@@ -236,8 +236,9 @@ Stack `stacks/netalertr` in the `homelab` repo:
   README and the commit.
 - The volume is registered with the backup stack, the backup container is recreated
   so it archives the new set, and `check_backups.py` passes on `homelab`.
-- A Kuma monitor, which has to send the bearer token. How Kuma stores that is
-  unchecked, and the plan verifies it.
+- A Kuma monitor on `/`, with no token: Kuma stores headers as plain text in a
+  backed-up database, so the token stays out of it. It proves the service answers;
+  degraded states are reported by `status.py`. Owner's decision, 2026-10-31.
 
 `status.py` runs `docker exec netalertr /netalertr --healthcheck` and reports the
 printed reason, guarded by `has_run_here`. It holds no token. If the command cannot

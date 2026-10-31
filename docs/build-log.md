@@ -238,3 +238,8 @@ Seeded 58 MACs, 0 events, empty outbox, clients on all four networks. The compar
 2 NetAlertX MACs missing, both UniFi hardware rather than clients. The owner chose to
 excuse them over polling `stat/device`; the spec records it. The list is in the stack's
 `.env`, `NETALERTR_EXCUSED_MACS`, so no real MAC enters this repo.
+
+## Kuma, 2026-10-31
+
+The monitor probes `/` with no token, by the owner's decision, so the API token stays
+out of Kuma's database. Spec and plan updated.
