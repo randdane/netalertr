@@ -150,6 +150,10 @@ struct Core {
     /// only: a restart loses them, which is the spec's one accepted repeat.
     acks: Vec<(String, i64)>,
     health: Health,
+    /// The latest good poll of this process; `None` until the first one.
+    snapshot: Option<Snapshot>,
+    /// Bearer token for the API. Never saved, never put in a response.
+    api_token: String,
 }
 
 /// Directory holding `path`; a bare filename's parent is `Some("")`, which means ".".
@@ -162,7 +166,7 @@ fn parent_dir(path: &Path) -> &Path {
 
 impl Core {
     fn new(path: PathBuf, state: State) -> Core {
-        Core { path, state, acks: Vec::new(), health: Health::default() }
+        Core { path, state, acks: Vec::new(), health: Health::default(), snapshot: None, api_token: String::new() }
     }
 
     fn load(path: PathBuf) -> Result<Self, String> {
@@ -573,6 +577,103 @@ impl Core {
             },
         });
         (if degraded { 503 } else { 200 }, body)
+    }
+}
+
+type Response = (u16, &'static str, String);
+
+const JSON: &str = "application/json";
+const TEXT: &str = "text/plain; charset=utf-8";
+
+/// Compares over the longer input and folds the length difference in, so a mismatch
+/// never exits early. Only the token's length can show, never its bytes.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        diff |= (a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0)) as usize;
+    }
+    diff == 0
+}
+
+const ROOT_TEXT: &str = "netalertr: read-only API for new-device alerts and the device list.\n\
+Every path except / needs the header Authorization: Bearer <token>. Only GET is accepted.\n\
+\n\
+GET /                      this text\n\
+GET /devices               all known devices, with as_of (503 until the first good poll)\n\
+GET /devices/{mac}         one device\n\
+GET /events?since=<epoch>  events at or after since, oldest first\n\
+GET /health                service health\n";
+
+fn reply(code: u16, v: Value) -> Response {
+    (code, JSON, v.to_string())
+}
+
+/// Error bodies are fixed strings: nothing from the request is echoed back.
+fn err(code: u16, what: &'static str) -> Response {
+    reply(code, serde_json::json!({ "error": what }))
+}
+
+fn event_json(e: &Event) -> Value {
+    let mut v = serde_json::json!({
+        "at": e.at, "mac": e.mac, "type": e.kind, "from": e.from, "to": e.to, "vlan": e.vlan,
+    });
+    if e.kind == "new" {
+        v["alerted_at"] = e.alerted_at.into();
+    }
+    v
+}
+
+/// `method` and `url` as the HTTP server gives them; `auth` is the raw `Authorization`
+/// header. Order: `/` first (GET only, no token); every other path checks the token
+/// before the method, so an unauthenticated caller learns only 401; then 405, then routing.
+fn route(method: &str, url: &str, auth: Option<&str>, core: &Core, now: i64) -> Response {
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    if path == "/" {
+        return if method == "GET" { (200, TEXT, ROOT_TEXT.into()) } else { err(405, "method_not_allowed") };
+    }
+    let token = auth.and_then(|a| a.get(..7).filter(|p| p.eq_ignore_ascii_case("Bearer ")).map(|_| &a[7..]));
+    if core.api_token.is_empty() || !token.is_some_and(|t| ct_eq(t.as_bytes(), core.api_token.as_bytes())) {
+        return err(401, "unauthorized");
+    }
+    if method != "GET" {
+        return err(405, "method_not_allowed");
+    }
+    match path {
+        "/health" => {
+            let (code, v) = core.health(now);
+            reply(code, v)
+        }
+        "/devices" => match &core.snapshot {
+            None => err(503, "no_poll_yet"),
+            Some(snap) => {
+                let devices: Vec<Value> = core.state.known.iter().map(|(m, k)| device_json(m, k, snap)).collect();
+                reply(200, serde_json::json!({ "as_of": snap.as_of, "devices": devices }))
+            }
+        },
+        "/events" => {
+            let since = match query.split('&').find_map(|kv| kv.strip_prefix("since=")) {
+                None => 0,
+                Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => match v.parse::<i64>() {
+                    Ok(n) => n,
+                    Err(_) => return err(400, "bad_since"),
+                },
+                Some(_) => return err(400, "bad_since"),
+            };
+            let mut evs: Vec<&Event> = core.state.events.iter().filter(|e| e.at >= since).collect();
+            evs.sort_by_key(|e| e.at); // stable: ties keep log order
+            reply(200, serde_json::json!({ "events": evs.into_iter().map(event_json).collect::<Vec<_>>() }))
+        }
+        _ => match path.strip_prefix("/devices/") {
+            None => err(404, "not_found"),
+            Some(m) => {
+                let Some(mac) = norm_mac(m) else { return err(400, "bad_mac") };
+                let Some(snap) = &core.snapshot else { return err(503, "no_poll_yet") };
+                match core.state.known.get(&mac) {
+                    Some(k) => reply(200, device_json(&mac, k, snap)),
+                    None => err(404, "unknown_mac"),
+                }
+            }
+        },
     }
 }
 
@@ -1555,5 +1656,233 @@ mod tests {
         // empty outbox: no oldest age
         c.state.outbox.clear();
         assert!(c.health(100).1["counts"]["outbox_oldest_age_secs"].is_null());
+    }
+
+    // ---- API ----
+
+    const TOK: &str = "test-api-token-0123456789";
+
+    fn api_core() -> Core {
+        let mut c = hcore(true);
+        c.api_token = TOK.into();
+        c.state.known.insert(A.into(), known(Some("192.0.2.1"), Some("lan"), Some(1)));
+        c.state.known.insert(B.into(), known(None, None, None));
+        c.snapshot = Some(merge_lists(&[full(A)], &[full(A)], NOW));
+        c
+    }
+
+    fn get(c: &Core, url: &str) -> Response {
+        route("GET", url, Some(&format!("Bearer {TOK}")), c, NOW + 5)
+    }
+
+    fn json(r: &Response) -> Value {
+        assert_eq!(r.1, JSON);
+        serde_json::from_str(&r.2).unwrap()
+    }
+
+    fn ev(at: i64, mac: &str, kind: &str) -> Event {
+        Event { at, mac: mac.into(), kind: kind.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn root_needs_no_token_and_holds_no_data() {
+        let c = api_core();
+        let (code, ct, body) = route("GET", "/", None, &c, NOW);
+        assert_eq!((code, ct), (200, TEXT));
+        for m in [A, B, "192.0.2.", "test-device", "Acme", TOK] {
+            assert!(!body.contains(m), "{m} in root");
+        }
+        for path in ["/devices", "/events", "/health"] {
+            assert!(body.contains(path), "{path} documented");
+        }
+    }
+
+    #[test]
+    fn missing_and_wrong_token_get_401() {
+        let c = api_core();
+        let paths = ["/devices", "/devices/02:00:00:00:00:0a", "/devices/nope", "/events", "/events?since=1", "/health", "/nonexistent"];
+        let wrong = format!("Bearer {}", TOK.to_uppercase());
+        let short = &format!("Bearer {}", &TOK[..TOK.len() - 1]);
+        let long = &format!("Bearer {TOK}x");
+        for p in paths {
+            for auth in [None, Some(wrong.as_str()), Some(short.as_str()), Some(long.as_str()), Some("Bearer "), Some("Bearer"), Some(TOK), Some("Basic dGVzdA==")] {
+                let (code, _, body) = route("GET", p, auth, &c, NOW);
+                assert_eq!(code, 401, "{p} {auth:?}");
+                for m in [A, "192.0.2.", TOK] {
+                    assert!(!body.contains(m));
+                }
+            }
+        }
+        // a server started without a token accepts nothing, not even an empty one
+        let mut open = api_core();
+        open.api_token.clear();
+        assert_eq!(route("GET", "/devices", Some("Bearer "), &open, NOW).0, 401);
+        assert_eq!(route("GET", "/devices", None, &open, NOW).0, 401);
+    }
+
+    #[test]
+    fn non_get_gets_405() {
+        let c = api_core();
+        let auth = format!("Bearer {TOK}");
+        for m in ["POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"] {
+            for p in ["/devices", "/events", "/health", "/devices/02:00:00:00:00:0a", "/nonexistent"] {
+                assert_eq!(route(m, p, Some(&auth), &c, NOW).0, 405, "{m} {p}");
+            }
+            assert_eq!(route(m, "/", None, &c, NOW).0, 405, "{m} /");
+            // the token check comes first: without one a caller learns only 401
+            assert_eq!(route(m, "/devices", None, &c, NOW).0, 401, "{m} unauthenticated");
+        }
+    }
+
+    #[test]
+    fn devices_503_before_first_good_poll() {
+        let mut c = api_core();
+        c.snapshot = None;
+        assert_eq!(get(&c, "/devices").0, 503);
+        assert_eq!(get(&c, "/devices/02:00:00:00:00:0a").0, 503);
+        assert_eq!(get(&c, "/events").0, 200, "events come from the store");
+    }
+
+    #[test]
+    fn devices_serves_last_snapshot_after_failed_poll_with_as_of() {
+        let mut c = api_core();
+        c.health.record_error(&PollError::Http(401));
+        let r = route("GET", "/devices", Some(&format!("Bearer {TOK}")), &c, NOW + 9000);
+        assert_eq!(r.0, 200);
+        let v = json(&r);
+        assert_eq!(v["as_of"], NOW);
+        let list = v["devices"].as_array().unwrap();
+        assert_eq!(list.len(), 2, "every known device, including one dream does not list");
+        assert_eq!(list[0]["mac"], A);
+        assert_eq!(list[0]["on_dream"], true);
+        assert_eq!((list[1]["mac"].clone(), list[1]["on_dream"].clone()), (B.into(), false.into()));
+    }
+
+    #[test]
+    fn device_lookup_accepts_any_case() {
+        let c = api_core();
+        for url in ["/devices/02:00:00:00:00:0a", "/devices/02:00:00:00:00:0A"] {
+            let r = get(&c, url);
+            assert_eq!(r.0, 200, "{url}");
+            assert_eq!(json(&r)["mac"], A);
+        }
+    }
+
+    #[test]
+    fn malformed_mac_400() {
+        let c = api_core();
+        for url in ["/devices/nope", "/devices/", "/devices/02:00:00:00:00", "/devices/02-00-00-00-00-0a", "/devices/zz:00:00:00:00:0a", "/devices/a/b"] {
+            assert_eq!(get(&c, url).0, 400, "{url}");
+        }
+        let mut none = api_core();
+        none.snapshot = None;
+        assert_eq!(get(&none, "/devices/nope").0, 400, "malformed wins over 503");
+    }
+
+    #[test]
+    fn unknown_mac_404() {
+        let c = api_core();
+        assert_eq!(get(&c, "/devices/02:00:00:00:00:99").0, 404);
+        assert_eq!(get(&c, "/nonexistent").0, 404, "unknown paths only after auth");
+        assert_eq!(get(&c, "/devices/02:00:00:00:00:0a/extra").0, 400);
+    }
+
+    #[test]
+    fn events_since_filters_oldest_first() {
+        let mut c = api_core();
+        c.state.events = vec![ev(300, A, "ip_changed"), ev(100, B, "ip_changed"), ev(200, A, "network_changed")];
+        let ats = |url: &str| -> Vec<i64> {
+            let r = get(&c, url);
+            assert_eq!(r.0, 200);
+            json(&r)["events"].as_array().unwrap().iter().map(|e| e["at"].as_i64().unwrap()).collect()
+        };
+        assert_eq!(ats("/events?since=200"), [200, 300], "at or after, oldest first");
+        assert_eq!(ats("/events?since=301"), Vec::<i64>::new());
+        assert_eq!(ats("/events?other=1&since=100"), [100, 200, 300]);
+    }
+
+    #[test]
+    fn events_no_since_returns_all() {
+        let mut c = api_core();
+        c.state.events = vec![ev(300, A, "ip_changed"), ev(100, B, "ip_changed")];
+        let v = json(&get(&c, "/events"));
+        let ats: Vec<i64> = v["events"].as_array().unwrap().iter().map(|e| e["at"].as_i64().unwrap()).collect();
+        assert_eq!(ats, [100, 300]);
+    }
+
+    #[test]
+    fn malformed_since_400() {
+        let c = api_core();
+        for q in ["abc", "", "-", "1.5", "99999999999999999999", "1,2", " 5"] {
+            assert_eq!(get(&c, &format!("/events?since={q}")).0, 400, "since={q:?}");
+        }
+    }
+
+    #[test]
+    fn no_token_appears_in_any_response() {
+        let marks = ["MARK-API-TOKEN", "MARK-UNIFI-KEY", "MARK-NTFY-TOKEN", "MARK-WRONG-GUESS"];
+        let mut c = api_core();
+        c.api_token = marks[0].into();
+        let auth = format!("Bearer {}", marks[0]);
+        let bad = format!("Bearer {}", marks[3]);
+        let urls = ["/", "/devices", "/devices/02:00:00:00:00:0a", "/devices/nope", "/devices/02:00:00:00:00:99", "/events", "/events?since=x", "/health", "/nonexistent"];
+        c.health.record_error(&PollError::Http(401));
+        let mut n = 0;
+        for u in urls {
+            for (m, a) in [("GET", Some(auth.as_str())), ("GET", Some(bad.as_str())), ("GET", None), ("POST", Some(auth.as_str()))] {
+                let (_, _, body) = route(m, u, a, &c, NOW);
+                for mark in marks {
+                    assert!(!body.contains(mark), "{mark} in {m} {u} response: {body}");
+                }
+                n += 1;
+            }
+        }
+        assert_eq!(n, 36);
+    }
+
+    #[test]
+    fn event_json_has_exactly_the_spec_fields() {
+        let mut c = api_core();
+        c.state.events = vec![
+            Event { alerted_at: Some(NOW), ..ev(1, A, "new") },
+            ev(2, B, "new"),
+            Event { from: Some("192.0.2.1".into()), to: Some("192.0.2.2".into()), ..ev(3, A, "ip_changed") },
+            Event { from: Some("lan".into()), to: Some("iot".into()), vlan: Some(107), ..ev(4, A, "network_changed") },
+        ];
+        let v = json(&get(&c, "/events"));
+        let keys = |e: &Value| {
+            let mut k: Vec<String> = e.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        let ev_ = v["events"].as_array().unwrap();
+        let base = ["at", "from", "mac", "to", "type", "vlan"];
+        let with = ["alerted_at", "at", "from", "mac", "to", "type", "vlan"];
+        assert_eq!(keys(&ev_[0]), with);
+        assert_eq!(keys(&ev_[1]), with, "a new event not yet alerted shows alerted_at: null");
+        assert!(ev_[1]["alerted_at"].is_null());
+        assert_eq!(ev_[0]["alerted_at"], NOW);
+        assert_eq!(keys(&ev_[2]), base);
+        assert_eq!(keys(&ev_[3]), base);
+        assert_eq!(ev_[3]["type"], "network_changed");
+        assert_eq!(ev_[3]["vlan"], 107);
+    }
+
+    #[test]
+    fn times_are_epoch_and_unknowns_null() {
+        let mut c = api_core();
+        c.state.events = vec![ev(NOW - 1, B, "new")];
+        let d = json(&get(&c, "/devices/02:00:00:00:00:0b"));
+        for f in ["name", "hostname", "vendor", "ip", "network", "vlan", "first_seen", "last_seen"] {
+            assert!(d[f].is_null(), "{f}");
+        }
+        let a = json(&get(&c, "/devices/02:00:00:00:00:0a"));
+        assert!(a["first_seen"].is_i64() && a["last_seen"].is_i64(), "epoch seconds, not strings");
+        let l = json(&get(&c, "/devices"));
+        assert!(l["as_of"].is_i64());
+        let e = json(&get(&c, "/events"));
+        assert!(e["events"][0]["at"].is_i64());
+        let h = json(&get(&c, "/health"));
+        assert!(h["last_good_poll"].is_null(), "unknown time is null, not 0");
     }
 }

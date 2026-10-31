@@ -112,3 +112,23 @@ Test `new_mac_ignores_vlan_from_rest_user`. No existing test relied on the old b
   `outbox_oldest_age_secs` (null when empty), `events_kept`. Before a first good poll the
   client and coverage counts are 0.
 - `schema_changed:<field>` uses `last_ip` for `rest/user`'s IP and `ip` for `stat/sta`'s.
+
+## Step 7: API
+
+- `route(method, url, auth, core, now)` as planned. `Core` gained `snapshot: Option<Snapshot>`
+  (`None` until this process's first good poll) and `api_token: String` (never saved or sent).
+  Step 8 must set both. `drain` still takes `snap` as a parameter, so Step 8 passes a clone or
+  the snapshot taken out of `Core` to avoid borrowing `self` twice.
+- **Order:** `/` first (GET gives the text, anything else 405, no token). Every other path checks the
+  token before the method, so an unauthenticated POST gets 401 and learns nothing; with a valid
+  token, a non-GET gets 405 even on a path that does not exist; unknown paths get 404 only
+  after both. An empty configured `API_TOKEN` accepts nothing.
+- `ct_eq` runs over the longer input and folds the length difference in; only the token's length
+  can show. The `Bearer` scheme is matched case-insensitively.
+- For `/devices/{mac}` the order is 400, then 503, then 404, as the spec lists them.
+- `/devices` returns `{"as_of", "devices": [...]}` for every known MAC, in MAC order; a single
+  device is the bare object. `/events` returns `{"events": [...]}`, sorted by `at` (stable).
+  The spec fixes neither envelope.
+- `since` must be digits only and fit an `i64`; `""`, `-5`, `1.5`, `" 5"` and overflow are 400.
+- Error bodies are fixed `{"error": "<class>"}` strings; nothing from the request is echoed.
+- A `new` event always shows `alerted_at` (null until alerted); other events omit it.
