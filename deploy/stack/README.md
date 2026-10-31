@@ -46,12 +46,8 @@ already in `.env`.
 
 ## Unverified
 
-- `netalertr_compare.py` assumes NetAlertX's table `Devices`, columns `devMac` and
-  `devFirstConnection`, a UTC text timestamp format, the container name and
-  `NETALERTX_OWN_MAC` in its `.env`. The constants are at the top; confirm them on
-  the host before trusting the output.
-- `EXPECTED_NETWORKS` in the compare holds placeholders. Fill in the four names the
-  controller reports; the compare fails until then.
+- The compare fails until `NETALERTR_EXPECTED_NETWORKS` in `.env` holds the four
+  network names the controller reports.
 - The Kuma bearer-header monitor, and the memory figure on the host.
 
 ## Compare

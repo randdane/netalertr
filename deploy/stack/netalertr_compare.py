@@ -22,21 +22,24 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-# ASSUMPTIONS about NetAlertX. Part 2 of the plan reads the real schema and
-# corrects these before the compare is trusted.
+# Read from the running NetAlertX 2026-10-31: table, columns, text timestamps. The
+# newest timestamp reads as 127 s old in UTC and hours ahead in its local zone, so UTC.
 NETALERTX_CONTAINER = "netalertx"
 NETALERTX_DB = "/data/db/app.db"
 NETALERTX_TABLE = "Devices"
 NETALERTX_MAC_COLUMN = "devMac"
 NETALERTX_FIRST_COLUMN = "devFirstConnection"
-NETALERTX_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"  # timestamp parser; text, UTC assumed
+NETALERTX_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"  # text, UTC
 NETALERTX_TIME_ZONE = timezone.utc
 NETALERTX_ENV = Path(__file__).resolve().parent.parent / "netalertx" / ".env"
-NETALERTX_OWN_MAC_KEY = "NETALERTX_OWN_MAC"  # NetAlertX's own interface; excused
+NETALERTX_OWN_MAC_KEY = "NETALERTX_MAC"  # NetAlertX's own interface; excused
+# Its /tmp is a mode-1700 tmpfs owned by this user, and root there has no override.
+NETALERTX_USER = "netalertx"
 
 NETALERTR_CONTAINER = "netalertr"
-# TODO fill in on the host: the four network names `dream` reports. Placeholders
-# until then, and the compare says so.
+# The four network names `dream` reports come from NETALERTR_EXPECTED_NETWORKS
+# (comma-separated) in this stack's .env, so they stay out of the repo.
+# Placeholders until then, and the compare says so.
 EXPECTED_NETWORKS = {"<network-1>", "<network-2>", "<network-3>", "<network-4>"}
 
 
@@ -75,16 +78,20 @@ def parse_time(text):
 def read_netalertx():
     """[(mac, first_connection_epoch or None)] from a backup-API copy."""
     c = NETALERTX_CONTAINER
-    subprocess.run(["docker", "exec", c, "python3", "-c", BACKUP], check=True)
+    tmp = "/tmp/netalertr-compare.db"
+    ex = ["docker", "exec", "-u", NETALERTX_USER, c]
+    subprocess.run([*ex, "python3", "-c", BACKUP], check=True)
     try:
         with tempfile.TemporaryDirectory() as d:
-            subprocess.run(["docker", "cp", "-q", f"{c}:/tmp/netalertr-compare.db", f"{d}/c.db"], check=True)
+            # `docker cp` cannot read a tmpfs.
+            with open(f"{d}/c.db", "wb") as out:
+                subprocess.run([*ex, "cat", tmp], stdout=out, check=True)
             db = sqlite3.connect(f"{d}/c.db")
             rows = db.execute(f"select {NETALERTX_MAC_COLUMN}, {NETALERTX_FIRST_COLUMN} "
                               f"from {NETALERTX_TABLE}").fetchall()
             db.close()
     finally:
-        subprocess.run(["docker", "exec", c, "rm", "-f", "/tmp/netalertr-compare.db"], check=False)
+        subprocess.run([*ex, "rm", "-f", tmp], check=False)
     return [(str(m).lower(), parse_time(t)) for m, t in rows if m]
 
 
@@ -155,7 +162,7 @@ def report(f):
         say(f"new event without alerted_at: {m}", True)
     say(f"outbox size {f['outbox']}", f["outbox"] > 0)
     if f["placeholders"]:
-        say("EXPECTED_NETWORKS still holds placeholders; fill them in on the host", True)
+        say("NETALERTR_EXPECTED_NETWORKS is not set in .env; fill it in on the host", True)
     for n in f["empty_networks"]:
         if not n.startswith("<"):
             say(f"expected network has no known MAC: {n}", True)
@@ -230,6 +237,14 @@ def self_test():
         # Placeholders fail until filled in.
         EXPECTED_NETWORKS = keep
         assert report(analyse(clean, [("02:00:00:00:00:01", 5), ("02:00:00:00:00:02", 5)], None))[1]
+        # Expected names come from the .env; absent means placeholders stay.
+        with tempfile.TemporaryDirectory() as d:
+            e = Path(d) / ".env"
+            assert read_expected_networks(e) is None
+            e.write_text("X=1\nNETALERTR_EXPECTED_NETWORKS=lan, iot\n")
+            assert read_expected_networks(e) == {"lan", "iot"}
+            e.write_text("X=1\n")
+            assert read_expected_networks(e) is None
         # Timestamp parser and tar unpacking.
         assert parse_time("1970-01-01 00:01:40") == 100 and parse_time("") is None
         buf = io.BytesIO()
@@ -244,9 +259,20 @@ def self_test():
     print("self-test passed")
 
 
+def read_expected_networks(env_file):
+    """The names from the stack's .env, or None if unset; nothing else is kept."""
+    try:
+        m = re.search(r"^NETALERTR_EXPECTED_NETWORKS=(.+)$", Path(env_file).read_text(), re.M)
+    except OSError:
+        return None
+    return {n.strip() for n in m[1].split(",") if n.strip()} if m else None
+
+
 def main():
+    global EXPECTED_NETWORKS
     if "--self-test" in sys.argv:
         return self_test()
+    EXPECTED_NETWORKS = read_expected_networks(Path(__file__).resolve().parent / ".env") or EXPECTED_NETWORKS
     state = read_state()
     lines, fail = report(analyse(state, read_netalertx(), read_own_mac()))
     print("\n".join(lines))

@@ -219,3 +219,15 @@ target gets no request, the poll fails with `http_302` and `http_307`, nothing c
 | No tests for alias change and alerting during a schema change | low | Fixed. `alias_and_hostname_change_is_not_an_event` and `new_device_still_alerts_during_schema_change`; both passed on first run, so they add coverage and no behaviour changed |
 | Test of the 300 s and 60 s defaults | low | Rejected: they are single literals, so a test would restate them or wait out the real intervals |
 | Image and compose restrictions | none | No findings |
+
+## Part 2 gate, 2026-10-31
+
+Read from the running NetAlertX: 35 devices; table and columns as assumed; text
+timestamps in the assumed format. Corrections to the compare:
+
+- UTC is confirmed by measurement: the newest timestamp reads as 127 s old in UTC.
+- The own-MAC key is `NETALERTX_MAC`, not `NETALERTX_OWN_MAC`.
+- Its `/tmp` is a mode-1700 tmpfs, so the copy runs as user `netalertx`, and `docker cp`
+  cannot read a tmpfs (tested), so the copy comes out through `exec cat`.
+- Departure: the expected network names live in the stack's `.env`, not a constant, so
+  they stay out of a repo meant to go public.
