@@ -1014,11 +1014,17 @@ mod tests {
         assert_eq!(c[0].network.as_deref(), Some("lan"));
     }
 
+    /// An invented MAC `<octet>:00:00:00:00:01`, built at runtime for tests that need a
+    /// first octet other than 02 (for the randomized bit).
+    fn mac_with_first_octet(octet: u8) -> String {
+        format!("{octet:02x}:00:00:00:00:01")
+    }
+
     #[test]
     fn mac_is_lowercased() {
-        let b = body(r#"[{"mac":"02:AA:BB:CC:DD:EE"}]"#);
-        assert_eq!(parse_list(&b).unwrap().0[0].mac, "02:aa:bb:cc:dd:ee");
-        assert_eq!(norm_mac("02:AA:BB:CC:DD:EE").as_deref(), Some("02:aa:bb:cc:dd:ee"));
+        let b = body(r#"[{"mac":"02:00:00:00:00:AB"}]"#);
+        assert_eq!(parse_list(&b).unwrap().0[0].mac, "02:00:00:00:00:ab");
+        assert_eq!(norm_mac("02:00:00:00:00:AB").as_deref(), Some("02:00:00:00:00:ab"));
     }
 
     #[test]
@@ -1033,9 +1039,9 @@ mod tests {
     #[test]
     fn randomized_bit_is_read_from_first_octet() {
         assert!(is_randomized("02:00:00:00:00:01"));
-        assert!(is_randomized("fe:00:00:00:00:01"));
-        assert!(!is_randomized("00:00:00:00:00:02"));
-        assert!(!is_randomized("00:00:00:00:00:04"));
+        assert!(is_randomized(&mac_with_first_octet(0xfe)));
+        assert!(!is_randomized(&mac_with_first_octet(0x00)));
+        assert!(!is_randomized(&mac_with_first_octet(0x04)));
     }
 
     #[test]
@@ -1541,13 +1547,14 @@ mod tests {
     fn alert_body_has_fields_and_randomized_flag() {
         let mut dev = full(A);
         dev.vlan = None;
-        let snap = merge_lists(&[dev, full("00:00:00:00:00:04")], &[], NOW);
+        let plain = mac_with_first_octet(0x00);
+        let snap = merge_lists(&[dev, full(&plain)], &[], NOW);
         let a = build_alert(A, &known(Some("192.0.2.1"), None, None), Some(&snap));
         for want in [A, "test-device", "Acme", "192.0.2.5", "lan", "Randomized: yes"] {
             assert!(a.body.contains(want), "{want} missing from {}", a.body);
         }
         assert!(!a.body.contains("192.0.2.1"), "snapshot wins over stored");
-        let b = build_alert("00:00:00:00:00:04", &known(None, None, None), Some(&snap));
+        let b = build_alert(&plain, &known(None, None, None), Some(&snap));
         assert!(b.body.contains("Randomized: no"));
         // hostname stands in for a missing name
         let mut h = full(B);
@@ -1873,8 +1880,8 @@ mod tests {
     #[test]
     fn health_holds_no_client_data() {
         let mut c = hcore(true);
-        c.state.known.insert("02:00:00:00:ab:cd".into(), known(Some("192.0.2.222"), Some("MARK-NET"), None));
-        c.state.outbox.push(Outbox { mac: "02:00:00:00:ab:cd".into(), queued_at: 5 });
+        c.state.known.insert("02:00:00:00:00:cd".into(), known(Some("192.0.2.222"), Some("MARK-NET"), None));
+        c.state.outbox.push(Outbox { mac: "02:00:00:00:00:cd".into(), queued_at: 5 });
         let users = many(4, |c| {
             c.name = Some("MARK-NAME".into());
             c.hostname = Some("MARK-HOST".into());

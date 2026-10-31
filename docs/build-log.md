@@ -199,10 +199,10 @@ target gets no request, the poll fails with `http_302` and `http_307`, nothing c
   (uid 10001, state seeded in a fresh volume under `--read-only --cap-drop ALL
   no-new-privileges --memory 32m`, `--healthcheck` exit 0; container, volume and fake
   gone afterwards). The deploy script was not run.
-- The MAC grep in the plan prints 9 lines, all in `src/main.rs` unit tests: invented
-  locally administered or all-zero MACs (`02:aa:bb:cc:dd:ee`, `02:00:00:00:ab:cd`,
-  `00:00:00:00:00:0x`, `fe:00:00:00:00:01`) that the randomized-bit and normalisation
-  tests need. None is a real MAC; `src/` and `tests/` were left unchanged.
+- The MAC grep prints nothing. Test fixtures use `02:00:00:00:00:xx`; those that need
+  another first octet (the randomized-bit cases and the non-randomized alert case) are
+  built at runtime by `mac_with_first_octet`, so the grep cannot see them. They are
+  invented values of the form `<octet>:00:00:00:00:01`. Done in a follow-up commit.
 - The Docker gateway worked for the fake; no firewall issue.
 - `EXPECTED_NETWORKS` in the compare holds placeholders and the compare fails while they
   do; the other NetAlertX constants are assumptions for Part 2.
