@@ -54,11 +54,15 @@ def read_state():
     return parse_tar_json(blob)
 
 
-BACKUP = (
-    "import sqlite3;"
-    f"s=sqlite3.connect({NETALERTX_DB!r});d=sqlite3.connect('/tmp/netalertr-compare.db');"
-    "s.backup(d);d.close();s.close()"
-)
+# The source opens read-only (a wrong path errors rather than creating an empty
+# file); only the temp copy is writable.
+def backup_snippet(src, dst):
+    return ("import sqlite3;"
+            f"s=sqlite3.connect('file:'+{src!r}+'?mode=ro',uri=True);d=sqlite3.connect({dst!r});"
+            "s.backup(d);d.close();s.close()")
+
+
+BACKUP = backup_snippet(NETALERTX_DB, "/tmp/netalertr-compare.db")
 
 
 def parse_time(text):
@@ -104,6 +108,8 @@ def analyse(state, rows, own_mac):
     na_macs = {m for m, _ in rows}
     networks = Counter((k.get("network") or "(unknown)") for k in state["known"].values())
     return {
+        "na_count": len(rows),
+        "no_first_time": sum(1 for _, t in rows if t is None),
         "missing": sorted(na_macs - known - {own_mac}),
         "own_excused": own_mac is not None and own_mac in na_macs - known,
         "added_without_new": sorted(m for m, t in rows
@@ -132,6 +138,11 @@ def report(f):
 
     if not f["seeded"]:
         say("netalertr has not seeded yet", True)
+    if f["na_count"] == 0:
+        say("NetAlertX device table is empty; nothing to compare", True)
+    if f["no_first_time"]:
+        say(f"{f['no_first_time']} NetAlertX device(s) have no first-connection time; "
+            "their add time cannot be checked", True)
     for m in f["missing"]:
         say(f"missing from netalertr: {m}", True)
     if f["own_excused"]:
@@ -197,9 +208,28 @@ def self_test():
         lines, fail = report(analyse({**clean, "known": {"02:00:00:00:00:01": k("lan")}},
                                      [("02:00:00:00:00:01", 5)], None))
         assert fail and any("iot" in x for x in lines)
+        # An empty NetAlertX table fails, and so do devices with no first-connection time.
+        lines, fail = report(analyse(clean, [], None))
+        assert fail and any("table is empty" in x for x in lines)
+        lines, fail = report(analyse(clean, [("02:00:00:00:00:01", 5), ("02:00:00:00:00:02", None)], None))
+        assert fail and any(x.startswith("FAIL 1 NetAlertX device") for x in lines), lines
+        # The source opens read-only: a wrong path errors and creates nothing.
+        with tempfile.TemporaryDirectory() as d:
+            bad = f"{d}/nope.db"
+            r = subprocess.run([sys.executable, "-c", backup_snippet(bad, f"{d}/copy.db")],
+                               capture_output=True)
+            assert r.returncode != 0 and not Path(bad).exists()
+            good = f"{d}/real.db"
+            db = sqlite3.connect(good)
+            db.execute("create table t(x)")
+            db.commit()
+            db.close()
+            r = subprocess.run([sys.executable, "-c", backup_snippet(good, f"{d}/copy.db")],
+                               capture_output=True)
+            assert r.returncode == 0 and Path(f"{d}/copy.db").exists(), r.stderr
         # Placeholders fail until filled in.
         EXPECTED_NETWORKS = keep
-        assert report(analyse(clean, [], None))[1]
+        assert report(analyse(clean, [("02:00:00:00:00:01", 5), ("02:00:00:00:00:02", 5)], None))[1]
         # Timestamp parser and tar unpacking.
         assert parse_time("1970-01-01 00:01:40") == 100 and parse_time("") is None
         buf = io.BytesIO()

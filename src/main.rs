@@ -1307,6 +1307,22 @@ mod tests {
     }
 
     #[test]
+    fn alias_and_hostname_change_is_not_an_event() {
+        let core = seeded(false);
+        let renamed = |mut c: Client| {
+            c.name = Some("renamed-device".into());
+            c.hostname = Some("renamed-host".into());
+            c
+        };
+        let user = renamed(cl(A, Some("192.0.2.1"), Some("lan"), None));
+        let sta = renamed(cl(A, Some("192.0.2.1"), Some("lan"), Some(1)));
+        let r = core.apply(&[user], &[sta], 0, NOW);
+        assert!(!r.changed);
+        assert!(r.state.events.is_empty() && r.state.outbox.is_empty());
+        assert_eq!(r.state, core.state);
+    }
+
+    #[test]
     fn first_real_value_fills_without_event() {
         let mut core = seeded(false);
         core.state.known.insert(A.into(), known(None, None, None));

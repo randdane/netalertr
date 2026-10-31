@@ -13,7 +13,7 @@ dream_url=${DREAM_URL:?set DREAM_URL, the base through /proxy/network}
 : "${UNIFI_API_KEY:?set UNIFI_API_KEY}"
 rotate=${ROTATE_KEY:-0}
 
-if [ -n "$(git -C "$repo" status --porcelain --untracked-files=no)" ]; then
+if [ -n "$(git -C "$repo" status --porcelain)" ]; then
     echo "netalertr has uncommitted changes; deploy only from a commit" >&2
     exit 1
 fi
@@ -59,9 +59,14 @@ setvar API_TOKEN "$(openssl rand -hex 32)"
 
 if ! docker exec ntfy ntfy user list 2>&1 | grep -q "^user $user "; then
     # Tokens are how it logs in; nobody ever types this password.
-    docker exec -e NTFY_PASSWORD="$(openssl rand -hex 32)" ntfy ntfy user add "$user"
-    docker exec ntfy ntfy access "$user" "$topic" write-only
+    # Exported and passed by name, so the value never appears in an argument list.
+    NTFY_PASSWORD=$(openssl rand -hex 32)
+    export NTFY_PASSWORD
+    docker exec -e NTFY_PASSWORD ntfy ntfy user add "$user"
+    unset NTFY_PASSWORD
 fi
+# Every deploy, so the ACL is right even if an earlier run stopped after the user was made.
+docker exec ntfy ntfy access "$user" "$topic" write-only
 if ! grep -q '^NTFY_TOKEN=.' .env; then
     token=$(docker exec ntfy ntfy token add "$user" 2>&1 | grep -oE 'tk_[a-z0-9]+' || true)
     if [ -z "$token" ]; then

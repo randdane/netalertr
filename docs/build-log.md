@@ -206,3 +206,16 @@ target gets no request, the poll fails with `http_302` and `http_307`, nothing c
 - The Docker gateway worked for the fake; no firewall issue.
 - `EXPECTED_NETWORKS` in the compare holds placeholders and the compare fails while they
   do; the other NetAlertX constants are assumptions for Part 2.
+
+## Codex review, Step 9
+
+| Finding | Severity | Ruling |
+|---|---|---|
+| ntfy password in `docker exec`'s arguments | medium | Fixed. Exported as `NTFY_PASSWORD`, passed as `-e NTFY_PASSWORD`, then unset |
+| Write-only ACL applied only on user creation | medium | Fixed. Applied on every deploy |
+| Compare passes on empty or partial data | medium | Fixed. An empty NetAlertX table fails; devices with no first-connection time are counted and fail. Self-tests for both |
+| Compare opens the source database read-write | medium | Fixed. `mode=ro` URI; only the temp copy is writable. The self-test runs the same snippet against a bad temp path (non-zero exit, no file created) and a good one |
+| Deploy allows untracked source | medium | Fixed. `--untracked-files=no` dropped |
+| No tests for alias change and alerting during a schema change | low | Fixed. `alias_and_hostname_change_is_not_an_event` and `new_device_still_alerts_during_schema_change`; both passed on first run, so they add coverage and no behaviour changed |
+| Test of the 300 s and 60 s defaults | low | Rejected: they are single literals, so a test would restate them or wait out the real intervals |
+| Image and compose restrictions | none | No findings |

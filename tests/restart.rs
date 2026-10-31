@@ -599,6 +599,26 @@ fn healthcheck_flag_exits_nonzero_when_degraded() {
 }
 
 #[test]
+fn new_device_still_alerts_during_schema_change() {
+    let state = scratch("schema_alert");
+    preload(&state, &[A, B], &[]);
+    let fake = Fake::start(&[A, B], &[A]);
+    // oui is empty on every record from the start
+    fake.set(|s| s.users = users_body(&[A, B], false));
+    let app = start(fake.port, fake.port, &state, &[]);
+    wait("degraded", || app.health().0 == 503);
+    fake.set(|s| s.users = users_body(&[A, B, C], false));
+    wait("one alert", || fake.sent().len() == 1);
+    quiet();
+    assert_eq!(fake.sent().len(), 1, "alerted exactly once");
+    let (code, v) = app.health();
+    assert_eq!(code, 503);
+    assert!(v["reasons"].as_array().unwrap().iter().any(|r| r == "schema_changed:oui"), "{v}");
+    app.kill();
+    cleanup(&state);
+}
+
+#[test]
 fn ntfy_redirect_is_not_delivery() {
     for code in [302, 307] {
         let state = scratch(&format!("ntfyredirect{code}"));
