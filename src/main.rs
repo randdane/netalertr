@@ -143,6 +143,9 @@ struct State {
 struct Core {
     path: PathBuf,
     state: State,
+    /// (mac, accepted_at) for alerts ntfy accepted but whose ack save failed. In memory
+    /// only: a restart loses them, which is the spec's one accepted repeat.
+    acks: Vec<(String, i64)>,
 }
 
 /// Directory holding `path`; a bare filename's parent is `Some("")`, which means ".".
@@ -154,6 +157,10 @@ fn parent_dir(path: &Path) -> &Path {
 }
 
 impl Core {
+    fn new(path: PathBuf, state: State) -> Core {
+        Core { path, state, acks: Vec::new() }
+    }
+
     fn load(path: PathBuf) -> Result<Self, String> {
         let state = match fs::read(&path) {
             Ok(b) => serde_json::from_slice(&b)
@@ -162,7 +169,7 @@ impl Core {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
             Err(e) => return Err(format!("read {}: {e}", path.display())),
         };
-        Ok(Core { path, state })
+        Ok(Core::new(path, state))
     }
 
     /// Writes `state`, not `self.state`, so a caller can save a clone and swap it in
@@ -354,6 +361,14 @@ fn build_alert(mac: &str, k: &Known, snap: Option<&Snapshot>) -> Alert {
     Alert { title: "netalertr: new device".into(), body }
 }
 
+/// Marks `mac`'s alert as delivered: drops its outbox entry and sets `alerted_at`.
+fn ack(st: &mut State, mac: &str, at: i64) {
+    st.outbox.retain(|o| o.mac != mac);
+    if let Some(e) = st.events.iter_mut().rev().find(|e| e.kind == "new" && e.mac == mac && e.alerted_at.is_none()) {
+        e.alerted_at = Some(at);
+    }
+}
+
 /// What one `drain` pass did.
 #[derive(Debug, PartialEq)]
 struct Drained {
@@ -378,22 +393,34 @@ impl Core {
     /// or failed save.
     fn drain(&mut self, snap: Option<&Snapshot>, now: i64, send: &mut dyn FnMut(&Alert) -> bool) -> Drained {
         let mut out = Drained { sent: 0, store_failed: false };
+        // First settle acks that ntfy accepted earlier but that could not be saved: sending
+        // those entries again would repeat an alert with no crash to excuse it.
+        if !self.acks.is_empty() {
+            let mut next = self.state.clone();
+            for (mac, at) in &self.acks {
+                ack(&mut next, mac, *at);
+            }
+            if self.save(&next).is_err() {
+                out.store_failed = true;
+                return out;
+            }
+            self.state = next;
+            self.acks.clear();
+        }
         for entry in self.state.outbox.clone() {
             let k = self.state.known.get(&entry.mac).cloned().unwrap_or_default();
             if !send(&build_alert(&entry.mac, &k, snap)) {
                 break;
             }
             let mut next = self.state.clone();
-            next.outbox.retain(|o| o != &entry);
-            if let Some(e) = next.events.iter_mut().rev().find(|e| e.kind == "new" && e.mac == entry.mac && e.alerted_at.is_none()) {
-                e.alerted_at = Some(now);
-            }
+            ack(&mut next, &entry.mac, now);
             match self.save(&next) {
                 Ok(()) => {
                     self.state = next;
                     out.sent += 1;
                 }
                 Err(_) => {
+                    self.acks.push((entry.mac, now));
                     out.store_failed = true;
                     break;
                 }
@@ -539,7 +566,7 @@ mod tests {
             from: Some("192.0.2.5".into()), to: Some("192.0.2.6".into()), ..Default::default()
         });
         st.outbox.push(Outbox { mac: "02:00:00:00:00:02".into(), queued_at: 1300 });
-        let core = Core { path: p.clone(), state: State::default() };
+        let core = Core::new(p.clone(), State::default());
         core.save(&st).unwrap();
         assert_eq!(Core::load(p.clone()).unwrap().state, st);
         assert!(!p.with_extension("tmp").exists(), "temp file renamed away");
@@ -557,7 +584,7 @@ mod tests {
         }
         st.outbox.push(Outbox { mac: clients[0].mac.clone(), queued_at: 1000 });
         let p = scratch("transient");
-        Core { path: p.clone(), state: State::default() }.save(&st).unwrap();
+        Core::new(p.clone(), State::default()).save(&st).unwrap();
         let bytes = String::from_utf8(fs::read(&p).unwrap()).unwrap();
         for m in ["MARK-NAME-1", "MARK-HOST-2", "MARK-OUI-3", "987654321"] {
             assert!(!bytes.contains(m), "{m} leaked into the state file");
@@ -591,7 +618,7 @@ mod tests {
         if with_b {
             st.known.insert(B.into(), known(Some("192.0.2.2"), Some("lan"), None));
         }
-        Core { path: PathBuf::from("/nonexistent/state.json"), state: st }
+        Core::new(PathBuf::from("/nonexistent/state.json"), st)
     }
 
     fn sta_a(ip: Option<&str>, net: Option<&str>, vlan: Option<i64>) -> Vec<Client> {
@@ -600,7 +627,7 @@ mod tests {
 
     #[test]
     fn first_run_records_everyone_without_alerting() {
-        let core = Core { path: PathBuf::new(), state: State::default() };
+        let core = Core::new(PathBuf::new(), State::default());
         let r = core.apply(&[cl(A, Some("192.0.2.1"), Some("lan"), None), cl(B, None, None, None)], &[], 0, NOW);
         assert!(r.changed && r.state.seeded);
         assert_eq!(r.state.seeded_at, Some(NOW));
@@ -612,7 +639,7 @@ mod tests {
 
     #[test]
     fn first_run_includes_macs_only_in_stat_sta() {
-        let core = Core { path: PathBuf::new(), state: State::default() };
+        let core = Core::new(PathBuf::new(), State::default());
         let r = core.apply(&[cl(A, None, None, None)], &[cl(C, Some("192.0.2.3"), Some("iot"), Some(107))], 0, NOW);
         assert_eq!(r.state.known.len(), 2);
         assert_eq!(r.state.known[C], Known { first_recorded: NOW, ip: Some("192.0.2.3".into()), network: Some("iot".into()), vlan: Some(107) });
@@ -621,7 +648,7 @@ mod tests {
 
     #[test]
     fn first_run_with_skipped_records_does_not_seed() {
-        let core = Core { path: PathBuf::new(), state: State::default() };
+        let core = Core::new(PathBuf::new(), State::default());
         let r = core.apply(&[cl(A, None, None, None)], &[cl(B, None, None, None)], 1, NOW);
         assert!(!r.changed);
         assert_eq!(r.state, State::default());
@@ -679,7 +706,7 @@ mod tests {
         assert!(short.state.events.is_empty() && short.state.outbox.is_empty());
         assert_eq!(short.state.known.len(), 3);
         // and A returning after a short list is still not new
-        let back = Core { path: PathBuf::new(), state: short.state }.apply(&[cl(A, None, None, None)], &[], 0, NOW + 300);
+        let back = Core::new(PathBuf::new(), short.state).apply(&[cl(A, None, None, None)], &[], 0, NOW + 300);
         assert!(back.state.events.is_empty() && back.state.outbox.is_empty());
     }
 
@@ -1051,23 +1078,59 @@ mod tests {
         assert_eq!(c.state.events[0].alerted_at, None);
     }
 
+    fn drain_at(c: &mut Core, now: i64, sent: &mut Vec<String>) -> Drained {
+        c.drain(None, now, &mut |a: &Alert| {
+            sent.push(a.body.clone());
+            true
+        })
+    }
+
     #[test]
-    fn ack_save_failure_repeats_until_save_works() {
-        // Characterises a known limit: ntfy accepted, so every drain while the save keeps
-        // failing sends the same alert again. Recorded in docs/build-log.md.
-        let mut c = file_core("ackrepeat");
+    fn ack_save_failure_sends_once_across_failures_and_recovery() {
+        let mut c = file_core("ackonce");
         learn_b(&mut c);
         let dir = c.path.parent().unwrap().to_path_buf();
-        let saved = fs::read(&c.path).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         let mut sent = vec![];
-        drain_with(&mut c, true, &mut sent);
-        drain_with(&mut c, true, &mut sent);
-        assert_eq!(sent.len(), 2);
+        let d = drain_at(&mut c, NOW + 60, &mut sent);
+        assert_eq!((d.sent, d.store_failed), (0, true));
+        for t in [120, 180] {
+            let d = drain_at(&mut c, NOW + t, &mut sent);
+            assert_eq!((d.sent, d.store_failed), (0, true), "still failing, and still no send");
+        }
+        assert_eq!(sent.len(), 1);
+        fs::create_dir_all(&dir).unwrap(); // the disk recovers
+        let d = drain_at(&mut c, NOW + 240, &mut sent);
+        assert!(!d.store_failed);
+        assert_eq!(sent.len(), 1, "exactly one send overall");
+        assert!(c.state.outbox.is_empty() && c.acks.is_empty());
+        let disk = Core::load(c.path.clone()).unwrap().state;
+        assert!(disk.outbox.is_empty());
+        assert_eq!(disk.events[0].alerted_at, Some(NOW + 60), "the first acceptance time");
+        assert_eq!(disk, c.state);
+    }
+
+    #[test]
+    fn commit_during_pending_acks_keeps_them_and_sends_nothing() {
+        let mut c = file_core("ackcommit");
+        learn_b(&mut c);
+        let dir = c.path.parent().unwrap().to_path_buf();
+        fs::remove_dir_all(&dir).unwrap();
+        let mut sent = vec![];
+        drain_at(&mut c, NOW + 60, &mut sent); // B accepted, ack save fails
         fs::create_dir_all(&dir).unwrap();
-        fs::write(&c.path, saved).unwrap();
-        let d = drain_with(&mut c, true, &mut sent);
-        assert_eq!((d.sent, d.store_failed, sent.len()), (1, false, 3));
-        assert!(c.state.outbox.is_empty());
+        // a poll finds C while B's ack is pending: commit saves, and sends nothing itself
+        let r = c.apply(&[cl(A, None, None, None), cl(B, None, None, None), cl(C, None, None, None)], &[], 0, NOW + 100);
+        c.commit(r).unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(c.acks.len(), 1, "pending ack survives the commit");
+        assert_eq!(c.state.outbox.len(), 2, "B still listed until the ack is saved");
+        let d = drain_at(&mut c, NOW + 200, &mut sent);
+        assert_eq!((d.sent, d.store_failed), (1, false));
+        assert_eq!(sent.len(), 2, "B once, C once");
+        assert!(sent[0].contains(B) && sent[1].contains(C));
+        assert!(c.state.outbox.is_empty() && c.acks.is_empty());
+        let by_mac = |m: &str| c.state.events.iter().find(|e| e.mac == m && e.kind == "new").unwrap().alerted_at;
+        assert_eq!((by_mac(B), by_mac(C)), (Some(NOW + 60), Some(NOW + 200)));
     }
 }

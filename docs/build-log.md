@@ -76,11 +76,17 @@ Test `new_mac_ignores_vlan_from_rest_user`. No existing test relied on the old b
   send can only follow a successful save of the new MAC.
 - `drain` stops at the first refusal (the rest would fail the same way, each costing a
   timeout) and at the first failed ack save.
-- **A failed ack save can repeat the alert on every drain.** ntfy has accepted the
-  message, but the save failed, so the in-memory state keeps the entry and the next drain
-  (every 60 s) sends it again, for as long as saves keep failing. That is more than the
-  spec's one repeat after a crash. It ends when a save works. Not mitigated, since the
-  spec says the entry is kept; the repeat is bounded by a disk fault that `store_failed`
-  reports. Extra test `ack_save_failure_repeats_until_save_works` records this behaviour.
+- A failed ack save no longer repeats the alert. `Core` keeps in-memory `acks`
+  `(mac, accepted_at)`; each drain first applies them to a clone and saves, and on a failed
+  save returns `store_failed` without sending. Only a restart loses them, which is the
+  spec's accepted single repeat. `Core::new(path, state)` replaced the struct literals in the
+  tests, a mechanical change with no assertion touched.
 - Crash windows are tested by restoring an earlier saved file and reloading; the binary has
   no fault-injection code. Save failures are made by removing the state directory.
+
+## Codex review, Step 5
+
+| Finding | Severity | Ruling |
+|---|---|---|
+| A failed ack save resent the alert on every drain with no crash, beyond the spec's single repeat | medium | Fixed with in-memory pending acks, settled at the start of each drain. Test `ack_save_failure_sends_once_across_failures_and_recovery`. A poll's `commit` while acks are pending keeps them and sends nothing: `commit_during_pending_acks_keeps_them_and_sends_nothing` |
+| Order of save and send | none | No defects, verified by reading `drain` and `commit`: a send follows only a saved MAC (`commit` saves before the swap and drain reads the swapped state), and the entry leaves the outbox only after the ack save |
