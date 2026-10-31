@@ -27,3 +27,16 @@ Departures from `docs/plan.md`, and failures. Counts only; no client data.
   marker values in `name`, `hostname`, `oui` and `last_seen`, through
   `Known::from_client`, then checks the saved bytes. `apply` does not exist yet; Step 3's
   tests cover the same property through it.
+
+## Step 3: apply a good poll
+
+- `Core::apply(&self, users, stas, skipped, now)` returns `Changed { state, changed }`:
+  the plan names only the return type, so the clone and the flag are fields of it.
+  `self` is untouched; the caller saves `state` when `changed`, then swaps it in.
+- `changed` is also true when a first real value fills an unknown stored one, and when
+  pruning or the cap removes events, so those get saved.
+- An unseeded poll with `skipped > 0` returns the state unchanged: no seed, no prune.
+- A `network_changed` event carries the network names in `from` and `to` (equal when only
+  the VLAN moved) and the new VLAN in `vlan`. A network and VLAN change in one poll is one
+  event. Events older than 90 days go; an event exactly 90 days old stays.
+- Extra tests beyond the plan's list: none.

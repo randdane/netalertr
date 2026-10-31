@@ -170,6 +170,102 @@ impl Core {
     }
 }
 
+/// Result of `Core::apply`: the new state (a clone; `self` is untouched) and whether
+/// it differs from the old one. The caller saves `state` when `changed`, then swaps.
+struct Changed {
+    state: State,
+    changed: bool,
+}
+
+const EVENT_MAX_AGE_SECS: i64 = 90 * 86400;
+const EVENT_CAP: usize = 5000;
+
+impl Core {
+    /// Works on a clone. Changes come from `stas` only; `users` may lag, so it only
+    /// supplies MACs and the starting values of a new device.
+    fn apply(&self, users: &[Client], stas: &[Client], skipped: usize, now: i64) -> Changed {
+        let mut st = self.state.clone();
+        if !st.seeded && skipped > 0 {
+            // A partial baseline would raise false alerts later: stay unseeded, touch nothing.
+            return Changed { state: st, changed: false };
+        }
+        let mut seen: BTreeMap<&str, (Option<&Client>, Option<&Client>)> = BTreeMap::new();
+        for u in users {
+            seen.entry(&u.mac).or_default().0 = Some(u);
+        }
+        for t in stas {
+            seen.entry(&t.mac).or_default().1 = Some(t);
+        }
+        let mut changed = false;
+        if !st.seeded {
+            for (mac, (u, t)) in &seen {
+                st.known.insert(mac.to_string(), merged(*u, *t, now));
+            }
+            st.seeded = true;
+            st.seeded_at = Some(now);
+            return Changed { state: st, changed: true };
+        }
+        for (mac, (u, t)) in &seen {
+            let Some(k) = st.known.get_mut(*mac) else {
+                let k = merged(*u, *t, now);
+                st.events.push(Event { at: now, mac: mac.to_string(), kind: "new".into(), vlan: k.vlan, ..Default::default() });
+                st.outbox.push(Outbox { mac: mac.to_string(), queued_at: now });
+                st.known.insert(mac.to_string(), k);
+                changed = true;
+                continue;
+            };
+            let Some(t) = t else { continue };
+            let mut ev = |kind: &str, from: Option<String>, to: Option<String>, vlan: Option<i64>| {
+                st.events.push(Event { at: now, mac: mac.to_string(), kind: kind.into(), from, to, vlan, alerted_at: None });
+            };
+            if let Some(ip) = &t.ip {
+                if k.ip.as_ref() != Some(ip) {
+                    if k.ip.is_some() {
+                        ev("ip_changed", k.ip.clone(), Some(ip.clone()), None);
+                    }
+                    k.ip = Some(ip.clone());
+                    changed = true;
+                }
+            }
+            let net_differs = t.network.is_some() && k.network.is_some() && t.network != k.network;
+            let vlan_differs = t.vlan.is_some() && k.vlan.is_some() && t.vlan != k.vlan;
+            if net_differs || vlan_differs {
+                ev("network_changed", k.network.clone(), t.network.clone().or(k.network.clone()), t.vlan.or(k.vlan));
+            }
+            if t.network.is_some() && t.network != k.network {
+                k.network = t.network.clone();
+                changed = true;
+            }
+            if t.vlan.is_some() && t.vlan != k.vlan {
+                k.vlan = t.vlan;
+                changed = true;
+            }
+        }
+        let before = st.events.len();
+        st.events.retain(|e| e.at >= now - EVENT_MAX_AGE_SECS);
+        changed |= st.events.len() != before;
+        // ponytail: 5,000-event cap on a JSON file. Reaching it means the change rules need
+        // another look; if the log really must grow, move it to SQLite.
+        if st.events.len() > EVENT_CAP {
+            let over = st.events.len() - EVENT_CAP;
+            st.events.drain(..over);
+            changed = true;
+        }
+        Changed { state: st, changed }
+    }
+}
+
+/// A device's stored values: `stat/sta` first, else `rest/user` (which has no VLAN).
+fn merged(u: Option<&Client>, t: Option<&Client>, now: i64) -> Known {
+    let pick = |f: fn(&Client) -> Option<String>| t.and_then(f).or_else(|| u.and_then(f));
+    Known {
+        first_recorded: now,
+        ip: pick(|c| c.ip.clone()),
+        network: pick(|c| c.network.clone()),
+        vlan: t.and_then(|c| c.vlan).or_else(|| u.and_then(|c| c.vlan)),
+    }
+}
+
 fn main() {}
 
 #[cfg(test)]
@@ -330,5 +426,228 @@ mod tests {
             assert!(!bytes.contains(m), "{m} leaked into the state file");
         }
         assert!(bytes.contains("192.0.2.5"), "sanity: stored values are present");
+    }
+
+    fn cl(mac: &str, ip: Option<&str>, net: Option<&str>, vlan: Option<i64>) -> Client {
+        Client {
+            mac: mac.into(),
+            ip: ip.map(Into::into),
+            network: net.map(Into::into),
+            vlan,
+            ..Default::default()
+        }
+    }
+
+    const A: &str = "02:00:00:00:00:0a";
+    const B: &str = "02:00:00:00:00:0b";
+    const C: &str = "02:00:00:00:00:0c";
+    const NOW: i64 = 10_000_000;
+
+    fn known(ip: Option<&str>, net: Option<&str>, vlan: Option<i64>) -> Known {
+        Known { first_recorded: 1000, ip: ip.map(Into::into), network: net.map(Into::into), vlan }
+    }
+
+    /// A seeded core that already knows A (and B, if `with_b`).
+    fn seeded(with_b: bool) -> Core {
+        let mut st = State { seeded: true, seeded_at: Some(1000), ..Default::default() };
+        st.known.insert(A.into(), known(Some("192.0.2.1"), Some("lan"), Some(1)));
+        if with_b {
+            st.known.insert(B.into(), known(Some("192.0.2.2"), Some("lan"), None));
+        }
+        Core { path: PathBuf::from("/nonexistent/state.json"), state: st }
+    }
+
+    fn sta_a(ip: Option<&str>, net: Option<&str>, vlan: Option<i64>) -> Vec<Client> {
+        vec![cl(A, ip, net, vlan)]
+    }
+
+    #[test]
+    fn first_run_records_everyone_without_alerting() {
+        let core = Core { path: PathBuf::new(), state: State::default() };
+        let r = core.apply(&[cl(A, Some("192.0.2.1"), Some("lan"), None), cl(B, None, None, None)], &[], 0, NOW);
+        assert!(r.changed && r.state.seeded);
+        assert_eq!(r.state.seeded_at, Some(NOW));
+        assert_eq!(r.state.known.len(), 2);
+        assert_eq!(r.state.known[A].ip.as_deref(), Some("192.0.2.1"));
+        assert_eq!(r.state.known[A].first_recorded, NOW);
+        assert!(r.state.events.is_empty() && r.state.outbox.is_empty());
+    }
+
+    #[test]
+    fn first_run_includes_macs_only_in_stat_sta() {
+        let core = Core { path: PathBuf::new(), state: State::default() };
+        let r = core.apply(&[cl(A, None, None, None)], &[cl(C, Some("192.0.2.3"), Some("iot"), Some(107))], 0, NOW);
+        assert_eq!(r.state.known.len(), 2);
+        assert_eq!(r.state.known[C], Known { first_recorded: NOW, ip: Some("192.0.2.3".into()), network: Some("iot".into()), vlan: Some(107) });
+        assert!(r.state.events.is_empty() && r.state.outbox.is_empty());
+    }
+
+    #[test]
+    fn first_run_with_skipped_records_does_not_seed() {
+        let core = Core { path: PathBuf::new(), state: State::default() };
+        let r = core.apply(&[cl(A, None, None, None)], &[cl(B, None, None, None)], 1, NOW);
+        assert!(!r.changed);
+        assert_eq!(r.state, State::default());
+    }
+
+    #[test]
+    fn new_mac_writes_event_and_outbox() {
+        let core = seeded(false);
+        let r = core.apply(&[cl(A, Some("192.0.2.1"), Some("lan"), None), cl(B, Some("192.0.2.2"), Some("lan"), None)], &[], 0, NOW);
+        assert!(r.changed);
+        assert_eq!(r.state.events.len(), 1);
+        let e = &r.state.events[0];
+        assert_eq!((e.at, e.mac.as_str(), e.kind.as_str(), e.alerted_at), (NOW, B, "new", None));
+        assert_eq!(r.state.outbox, vec![Outbox { mac: B.into(), queued_at: NOW }]);
+        assert_eq!(r.state.known[B].ip.as_deref(), Some("192.0.2.2"));
+        assert_eq!(r.state.known[B].first_recorded, NOW);
+        assert_eq!(core.state.known.len(), 1, "self is untouched");
+    }
+
+    #[test]
+    fn new_mac_only_in_stat_sta_is_new() {
+        let core = seeded(false);
+        let r = core.apply(&[cl(A, None, None, None)], &[cl(C, Some("192.0.2.3"), Some("iot"), Some(107))], 0, NOW);
+        assert_eq!(r.state.events.len(), 1);
+        assert_eq!((r.state.events[0].mac.as_str(), r.state.events[0].kind.as_str()), (C, "new"));
+        assert_eq!(r.state.events[0].vlan, Some(107));
+        assert_eq!(r.state.outbox.len(), 1);
+        assert_eq!(r.state.known[C].vlan, Some(107));
+    }
+
+    #[test]
+    fn known_mac_writes_nothing() {
+        let core = seeded(false);
+        let r = core.apply(&[cl(A, Some("192.0.2.1"), Some("lan"), None)], &sta_a(Some("192.0.2.1"), Some("lan"), Some(1)), 0, NOW);
+        assert!(!r.changed);
+        assert_eq!(r.state, core.state);
+    }
+
+    #[test]
+    fn known_mac_missing_from_lists_is_kept_and_not_new() {
+        let core = seeded(true);
+        let r = core.apply(&[cl(A, Some("192.0.2.1"), Some("lan"), None)], &[], 0, NOW);
+        assert!(r.state.known.contains_key(B));
+        assert!(r.state.events.is_empty() && r.state.outbox.is_empty());
+        assert!(!r.changed);
+    }
+
+    #[test]
+    fn shortened_list_makes_nothing_new() {
+        let mut core = seeded(true);
+        core.state.known.insert(C.into(), known(None, None, None));
+        let full = core.apply(&[cl(A, None, None, None), cl(B, None, None, None), cl(C, None, None, None)], &[], 0, NOW);
+        assert!(full.state.events.is_empty());
+        let short = core.apply(&[cl(C, None, None, None)], &[], 0, NOW);
+        assert!(short.state.events.is_empty() && short.state.outbox.is_empty());
+        assert_eq!(short.state.known.len(), 3);
+        // and A returning after a short list is still not new
+        let back = Core { path: PathBuf::new(), state: short.state }.apply(&[cl(A, None, None, None)], &[], 0, NOW + 300);
+        assert!(back.state.events.is_empty() && back.state.outbox.is_empty());
+    }
+
+    #[test]
+    fn ip_change_from_stat_sta_is_logged_without_alert() {
+        let core = seeded(false);
+        let r = core.apply(&[], &sta_a(Some("192.0.2.77"), Some("lan"), Some(1)), 0, NOW);
+        assert!(r.changed);
+        assert_eq!(r.state.events.len(), 1);
+        let e = &r.state.events[0];
+        assert_eq!((e.kind.as_str(), e.mac.as_str(), e.at), ("ip_changed", A, NOW));
+        assert_eq!((e.from.as_deref(), e.to.as_deref()), (Some("192.0.2.1"), Some("192.0.2.77")));
+        assert!(r.state.outbox.is_empty());
+        assert_eq!(r.state.known[A].ip.as_deref(), Some("192.0.2.77"));
+    }
+
+    #[test]
+    fn network_change_is_logged_without_alert() {
+        let core = seeded(false);
+        let r = core.apply(&[], &sta_a(Some("192.0.2.1"), Some("iot"), Some(107)), 0, NOW);
+        assert_eq!(r.state.events.len(), 1);
+        let e = &r.state.events[0];
+        assert_eq!(e.kind, "network_changed");
+        assert_eq!((e.from.as_deref(), e.to.as_deref(), e.vlan), (Some("lan"), Some("iot"), Some(107)));
+        assert!(r.state.outbox.is_empty());
+        assert_eq!(r.state.known[A].network.as_deref(), Some("iot"));
+        assert_eq!(r.state.known[A].vlan, Some(107));
+    }
+
+    #[test]
+    fn vlan_change_same_network_is_network_changed() {
+        let core = seeded(false);
+        let r = core.apply(&[], &sta_a(Some("192.0.2.1"), Some("lan"), Some(5)), 0, NOW);
+        assert_eq!(r.state.events.len(), 1, "one event, not two");
+        let e = &r.state.events[0];
+        assert_eq!(e.kind, "network_changed");
+        assert_eq!((e.from.as_deref(), e.to.as_deref(), e.vlan), (Some("lan"), Some("lan"), Some(5)));
+        assert_eq!(r.state.known[A].vlan, Some(5));
+    }
+
+    #[test]
+    fn rest_user_difference_is_not_a_change() {
+        let core = seeded(false);
+        let r = core.apply(&[cl(A, Some("192.0.2.99"), Some("other"), Some(9))], &[], 0, NOW);
+        assert!(!r.changed);
+        assert_eq!(r.state, core.state);
+        // even when stat/sta lists the client without values of its own
+        let r = core.apply(&[cl(A, Some("192.0.2.99"), Some("other"), Some(9))], &sta_a(None, None, None), 0, NOW);
+        assert!(!r.changed);
+    }
+
+    #[test]
+    fn missing_value_is_not_a_change() {
+        let core = seeded(false);
+        let r = core.apply(&[], &sta_a(None, None, None), 0, NOW);
+        assert!(!r.changed);
+        assert_eq!(r.state.known[A], core.state.known[A]);
+    }
+
+    #[test]
+    fn first_real_value_fills_without_event() {
+        let mut core = seeded(false);
+        core.state.known.insert(A.into(), known(None, None, None));
+        let r = core.apply(&[], &sta_a(Some("192.0.2.1"), Some("lan"), Some(1)), 0, NOW);
+        assert!(r.changed, "a filled value must be saved");
+        assert!(r.state.events.is_empty() && r.state.outbox.is_empty());
+        assert_eq!(r.state.known[A], known(Some("192.0.2.1"), Some("lan"), Some(1)));
+    }
+
+    #[test]
+    fn unchanged_poll_needs_no_save() {
+        let mut core = seeded(true);
+        core.state.events.push(Event { at: NOW - 86400, mac: A.into(), kind: "ip_changed".into(), ..Default::default() });
+        let r = core.apply(
+            &[cl(A, Some("192.0.2.1"), Some("lan"), None), cl(B, Some("192.0.2.2"), Some("lan"), None)],
+            &sta_a(Some("192.0.2.1"), Some("lan"), Some(1)),
+            0,
+            NOW,
+        );
+        assert!(!r.changed);
+        assert_eq!(r.state, core.state);
+    }
+
+    #[test]
+    fn events_over_90_days_are_pruned() {
+        let mut core = seeded(false);
+        let day = 86400;
+        for (age, mac) in [(91 * day, B), (90 * day, C), (89 * day, A)] {
+            core.state.events.push(Event { at: NOW - age, mac: mac.into(), kind: "ip_changed".into(), ..Default::default() });
+        }
+        let r = core.apply(&[], &sta_a(Some("192.0.2.1"), Some("lan"), Some(1)), 0, NOW);
+        assert!(r.changed, "pruning alone must trigger a save");
+        let macs: Vec<&str> = r.state.events.iter().map(|e| e.mac.as_str()).collect();
+        assert_eq!(macs, vec![C, A], "only events older than 90 days go");
+    }
+
+    #[test]
+    fn event_cap_drops_oldest_at_5000() {
+        let mut core = seeded(false);
+        for i in 0..5000 {
+            core.state.events.push(Event { at: NOW - 5000 + i, mac: A.into(), kind: "ip_changed".into(), ..Default::default() });
+        }
+        let r = core.apply(&[cl(C, None, None, None)], &[], 0, NOW);
+        assert_eq!(r.state.events.len(), 5000);
+        assert_eq!(r.state.events[0].at, NOW - 4999, "oldest dropped");
+        assert_eq!((r.state.events[4999].kind.as_str(), r.state.events[4999].mac.as_str()), ("new", C));
     }
 }
