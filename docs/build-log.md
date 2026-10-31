@@ -189,3 +189,20 @@ agent could have forwarded `X-API-KEY` to a redirect target. The `dream` agent n
 `redirects(0)` and a non-2xx answer is `PollError::Http(code)`. Test
 `dream_redirect_fails_poll_and_does_not_follow` (302 on `rest/user`, 307 on `stat/sta`; the
 target gets no request, the poll fails with `http_302` and `http_307`, nothing changes).
+
+## Step 9: image and draft stack files
+
+- Image `netalertr:dev`: 2.02 MB (as `docker image ls` reports).
+- Checks run: `cargo test` (83 unit, 16 end-to-end, all pass), `docker build`, compare
+  `--self-test`, `bash -n` and `shellcheck` on both scripts (clean; one SC2029 disabled
+  on purpose, since the remote command is built on the client), `bash deploy/smoke.sh`
+  (uid 10001, state seeded in a fresh volume under `--read-only --cap-drop ALL
+  no-new-privileges --memory 32m`, `--healthcheck` exit 0; container, volume and fake
+  gone afterwards). The deploy script was not run.
+- The MAC grep in the plan prints 9 lines, all in `src/main.rs` unit tests: invented
+  locally administered or all-zero MACs (`02:aa:bb:cc:dd:ee`, `02:00:00:00:ab:cd`,
+  `00:00:00:00:00:0x`, `fe:00:00:00:00:01`) that the randomized-bit and normalisation
+  tests need. None is a real MAC; `src/` and `tests/` were left unchanged.
+- The Docker gateway worked for the fake; no firewall issue.
+- `EXPECTED_NETWORKS` in the compare holds placeholders and the compare fails while they
+  do; the other NetAlertX constants are assumptions for Part 2.
