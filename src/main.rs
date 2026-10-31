@@ -530,9 +530,6 @@ impl Health {
         let n = users.len();
         // Latches: while the count stays under half of the highest, that highest is kept.
         self.shrunk = self.high > 0 && n * 2 < self.high;
-        if !self.shrunk {
-            self.high = n;
-        }
         let cov = |list: &[Client], fields: [&'static str; 7]| fields.map(|f| (f, list.iter().filter(|c| has(c, f)).count()));
         self.users_cov = cov(users, USER_FIELDS).into_iter().collect();
         self.stas_cov = cov(stas, STA_FIELDS).into_iter().collect();
@@ -542,6 +539,11 @@ impl Health {
             .chain(["ip", "network"].iter().filter(|f| !stas.is_empty() && self.stas_cov[**f] == 0))
             .map(|f| format!("schema_changed:{f}"))
             .collect();
+        // The baseline moves only on a poll with neither reason: a schema-degraded poll must
+        // not let a shrinking list drag its own yardstick down.
+        if !self.shrunk && self.schema.is_empty() {
+            self.high = n;
+        }
         (self.users, self.stas, self.skipped) = (n, stas.len(), skipped);
         self.last_good_poll = Some(now);
         self.last_error = None;
@@ -782,6 +784,10 @@ fn fetch(cfg: &Config, agent: &ureq::Agent, path: &str, parse: fn(&str) -> Parse
         .set("X-API-KEY", &cfg.unifi_key)
         .call()
         .map_err(classify)?;
+    // Redirects are not followed (ureq would forward X-API-KEY), so a 3xx arrives as Ok.
+    if !(200..=299).contains(&resp.status()) {
+        return Err(PollError::Http(resp.status()));
+    }
     let body = resp.into_string().map_err(|e| match e.kind() {
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => PollError::Timeout,
         _ => PollError::Network,
@@ -823,12 +829,13 @@ fn publish(cfg: &Config, agent: &ureq::Agent, a: &Alert) -> Result<(), String> {
         .send_json(serde_json::json!({
             "topic": cfg.ntfy_topic, "title": a.title, "message": a.body, "priority": 4,
         }))
-        .map(|_| ())
         .map_err(|e| match e {
             ureq::Error::Status(code, _) => format!("http_{code}"),
             ureq::Error::Transport(t) if is_timeout(&t) => "timeout".into(),
             ureq::Error::Transport(_) => "network".into(),
         })
+        // Redirects are off, so a 3xx comes back as Ok: only a 2xx means ntfy took it.
+        .and_then(|r| if (200..=299).contains(&r.status()) { Ok(()) } else { Err(format!("http_{}", r.status())) })
 }
 
 /// Two short locked steps around the network sends: `begin_drain` under the lock, every send
@@ -929,8 +936,8 @@ fn run() -> Result<(), String> {
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
         .with_no_client_auth();
-    let dream = ureq::AgentBuilder::new().tls_config(Arc::new(tls)).timeout(http_timeout).build();
-    let ntfy = ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).build();
+    let dream = ureq::AgentBuilder::new().tls_config(Arc::new(tls)).timeout(http_timeout).redirects(0).build();
+    let ntfy = ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).redirects(0).build();
 
     let (wake, woken): (Sender<()>, Receiver<()>) = std::sync::mpsc::channel();
     // Polls at start, then every POLL_SECS.
@@ -2164,5 +2171,24 @@ mod tests {
         assert!(e["events"][0]["at"].is_i64());
         let h = json(&get(&c, "/health"));
         assert!(h["last_good_poll"].is_null(), "unknown time is null, not 0");
+    }
+
+    #[test]
+    fn list_shrunk_baseline_holds_through_schema_degraded_polls() {
+        let mut c = hcore(true);
+        good(&mut c, 100, 0);
+        // dream's schema changes (oui gone) while the list also shrinks
+        for (n, t) in [(60, 300), (40, 600)] {
+            c.health.record_good(&many(n, |c| c.oui = None), &many(3, |_| {}), 0, t);
+        }
+        let (code, v) = c.health(610);
+        assert_eq!(code, 503);
+        let r = reasons(&v);
+        assert!(r.contains(&"list_shrunk") && r.contains(&"schema_changed:oui"), "{r:?}: 40 is under half of 100");
+        // the baseline only moves on a poll with neither reason
+        good(&mut c, 60, 900);
+        assert_eq!(c.health(910).0, 200);
+        good(&mut c, 29, 1200);
+        assert_eq!(reasons(&c.health(1210).1), ["list_shrunk"], "now the window is 60");
     }
 }

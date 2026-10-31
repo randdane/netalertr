@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 const A: &str = "02:00:00:00:00:0a";
 const B: &str = "02:00:00:00:00:0b";
 const C: &str = "02:00:00:00:00:0c";
+const D: &str = "02:00:00:00:00:0d";
 const UNIFI_KEY: &str = "test-unifi-key-MARK";
 const NTFY_TOKEN: &str = "test-ntfy-token-MARK";
 const API_TOKEN: &str = "test-api-token-MARK";
@@ -21,6 +22,8 @@ enum Ntfy {
     Up,
     Refuse,
     Hang,
+    /// Answers with this 3xx and a Location pointing at `/redirect-target`.
+    Redirect(u16),
 }
 
 struct FakeState {
@@ -35,6 +38,9 @@ struct FakeState {
     ntfy_attempts: usize,
     /// (path, X-API-KEY) of every request to the fake dream.
     hits: Vec<(String, Option<String>)>,
+    /// (X-API-KEY) of every request that reached `/redirect-target`, which only a
+    /// followed redirect can do. It answers 200 with a valid list, so following looks fine.
+    redirect_hits: Vec<Option<String>>,
 }
 
 struct Fake {
@@ -66,9 +72,21 @@ fn stas_body(macs: &[&str]) -> String {
     json!({"meta": {"rc": "ok"}, "data": data}).to_string()
 }
 
+fn location() -> tiny_http::Header {
+    tiny_http::Header::from_bytes(&b"Location"[..], &b"/redirect-target"[..]).unwrap()
+}
+
 fn handle(mut r: tiny_http::Request, st: Arc<Mutex<FakeState>>) {
     let url = r.url().to_string();
-    if url == USERS_PATH || url == STAS_PATH {
+    if url == "/redirect-target" {
+        let key = r.headers().iter().find(|h| h.field.equiv("X-API-KEY")).map(|h| h.value.to_string());
+        let body = {
+            let mut s = st.lock().unwrap();
+            s.redirect_hits.push(key);
+            s.users.clone()
+        };
+        let _ = r.respond(tiny_http::Response::from_string(body));
+    } else if url == USERS_PATH || url == STAS_PATH {
         let key = r.headers().iter().find(|h| h.field.equiv("X-API-KEY")).map(|h| h.value.to_string());
         let (hang, status, body) = {
             let mut s = st.lock().unwrap();
@@ -80,6 +98,7 @@ fn handle(mut r: tiny_http::Request, st: Arc<Mutex<FakeState>>) {
             std::thread::sleep(Duration::from_secs(6));
         }
         let _ = match status {
+            Some(code) if (300..400).contains(&code) => r.respond(tiny_http::Response::empty(code).with_header(location())),
             Some(code) => r.respond(tiny_http::Response::empty(code)),
             None => r.respond(tiny_http::Response::from_string(body)),
         };
@@ -99,6 +118,9 @@ fn handle(mut r: tiny_http::Request, st: Arc<Mutex<FakeState>>) {
             }
             Ntfy::Refuse => {
                 let _ = r.respond(tiny_http::Response::empty(403));
+            }
+            Ntfy::Redirect(code) => {
+                let _ = r.respond(tiny_http::Response::empty(code).with_header(location()));
             }
             Ntfy::Hang => {
                 std::thread::sleep(Duration::from_secs(20));
@@ -122,6 +144,7 @@ impl Fake {
             sent: vec![],
             ntfy_attempts: 0,
             hits: vec![],
+            redirect_hits: vec![],
         }));
         let s = st.clone();
         std::thread::spawn(move || {
@@ -137,6 +160,9 @@ impl Fake {
     }
     fn sent(&self) -> Vec<(String, Value)> {
         self.st.lock().unwrap().sent.clone()
+    }
+    fn redirect_hits(&self) -> usize {
+        self.st.lock().unwrap().redirect_hits.len()
     }
     fn attempts(&self) -> usize {
         self.st.lock().unwrap().ntfy_attempts
@@ -434,16 +460,24 @@ fn sigkill_with_waiting_alert_delivers_once_after_restart_while_dream_is_down() 
 #[test]
 fn sigkill_restart_does_not_repeat_delivered_alerts() {
     let state = scratch("killdelivered");
-    preload(&state, &[A, B], &[]);
+    // D is known but absent from the lists dream keeps returning
+    preload(&state, &[A, B, D], &[]);
     let fake = Fake::start(&[A, B, C], &[A]);
     let app = start(fake.port, fake.port, &state, &[]);
     wait("delivered", || fake.sent().len() == 1);
     wait("outbox empty on disk", || state_json(&state).is_some_and(|s| s["outbox"].as_array().unwrap().is_empty()));
+    let before = state_json(&state).unwrap();
+    assert!(before["known"].as_object().unwrap().contains_key(D));
+    assert!(before["events"][0]["alerted_at"].is_i64());
     app.kill();
     let app = start(fake.port, fake.port, &state, &[]);
     wait("a good poll", || app.health().1["last_good_poll"].is_i64());
     quiet();
     assert_eq!(fake.sent().len(), 1, "not repeated");
+    let after = state_json(&state).unwrap();
+    assert_eq!(after["known"], before["known"], "a device missing from the lists is kept");
+    assert_eq!(after["seeded_at"], before["seeded_at"]);
+    assert_eq!(after["events"], before["events"], "events and alerted_at survive the restart");
     app.kill();
     cleanup(&state);
 }
@@ -560,6 +594,97 @@ fn healthcheck_flag_exits_nonzero_when_degraded() {
     assert_eq!(code, Some(1));
     assert_eq!(out.trim().lines().count(), 1);
     assert!(out.contains("schema_changed:oui"), "{out}");
+    app.kill();
+    cleanup(&state);
+}
+
+#[test]
+fn ntfy_redirect_is_not_delivery() {
+    for code in [302, 307] {
+        let state = scratch(&format!("ntfyredirect{code}"));
+        preload(&state, &[A, B], &[C]);
+        let fake = Fake::start(&[A, B, C], &[A]);
+        fake.set(|s| s.ntfy = Ntfy::Redirect(code));
+        let app = start(fake.port, fake.port, &state, &[]);
+        wait("tried and redirected", || fake.attempts() >= 2);
+        quiet();
+        assert_eq!(fake.redirect_hits(), 0, "{code}: the redirect was not followed");
+        assert!(fake.sent().is_empty(), "{code}");
+        let s = state_json(&state).unwrap();
+        assert_eq!(s["outbox"].as_array().unwrap().len(), 1, "{code}: the entry stays on disk");
+        assert!(logs_say(&app, "ntfy send failed: http_"), "{code}: {}", app.logs());
+        fake.set(|s| s.ntfy = Ntfy::Up);
+        wait("delivered once ntfy is back", || fake.sent().len() == 1);
+        quiet();
+        assert_eq!(fake.sent().len(), 1, "{code}: exactly once");
+        assert!(state_json(&state).unwrap()["outbox"].as_array().unwrap().is_empty());
+        app.kill();
+        cleanup(&state);
+    }
+}
+
+fn logs_say(app: &App, what: &str) -> bool {
+    app.logs().contains(what)
+}
+
+#[test]
+fn dream_redirect_fails_poll_and_does_not_follow() {
+    let state = scratch("dreamredirect");
+    preload(&state, &[A, B], &[]);
+    let fake = Fake::start(&[A, B, C], &[A]);
+    fake.set(|s| s.users_status = Some(302));
+    let app = start(fake.port, fake.port, &state, &[]);
+    wait("the redirect is a failed poll", || app.health().1["last_error"] == "http_302");
+    fake.set(|s| {
+        s.users_status = None;
+        s.stas_status = Some(307);
+    });
+    wait("so is the other endpoint's", || app.health().1["last_error"] == "http_307");
+    quiet();
+    assert_eq!(fake.redirect_hits(), 0, "nothing followed, so the key went nowhere");
+    assert!(fake.sent().is_empty());
+    assert_eq!(app.health().1["last_good_poll"], Value::Null);
+    let s = state_json(&state).unwrap();
+    assert!(!s["known"].as_object().unwrap().contains_key(C));
+    assert!(s["events"].as_array().unwrap().is_empty());
+    app.kill();
+    cleanup(&state);
+}
+
+#[test]
+fn unifi_outage_and_return_in_one_process_makes_nothing_new() {
+    let state = scratch("oneprocess");
+    preload(&state, &[A, B], &[]);
+    let fake = Fake::start(&[A, B], &[A]);
+    let app = start(fake.port, fake.port, &state, &[]);
+    wait("a good poll", || app.health().1["last_good_poll"].is_i64());
+    let before = state_json(&state).unwrap();
+    let first_good = app.health().1["last_good_poll"].as_i64().unwrap();
+    // an outage: errors, then hangs
+    fake.set(|s| {
+        s.users_status = Some(500);
+        s.stas_status = Some(500);
+    });
+    wait("errors noticed", || app.health().1["last_error"] == "http_500");
+    fake.set(|s| {
+        s.users_status = None;
+        s.stas_status = None;
+        s.hang_dream = true;
+    });
+    wait("hang noticed", || app.health().1["last_error"] == "timeout");
+    // dream comes back with the same list, in the same process
+    fake.set(|s| s.hang_dream = false);
+    wait("recovered", || {
+        let v = app.health().1;
+        v["last_error"].is_null() && v["last_good_poll"].as_i64().unwrap() > first_good
+    });
+    quiet();
+    assert!(fake.sent().is_empty());
+    let after = state_json(&state).unwrap();
+    assert_eq!(after["known"], before["known"]);
+    assert_eq!(after["events"], before["events"]);
+    assert!(after["events"].as_array().unwrap().is_empty());
+    assert!(after["outbox"].as_array().unwrap().is_empty());
     app.kill();
     cleanup(&state);
 }

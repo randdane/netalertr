@@ -173,3 +173,19 @@ Test `new_mac_ignores_vlan_from_rest_user`. No existing test relied on the old b
 - Flakiness: the service's own port is picked then released, so under load another test could
   take it and the service would exit at once. `start` now retries on a new port. After that, 18
   runs of the end-to-end suite three at a time, and several serial runs, had no failure.
+
+## Codex review, Step 8
+
+| Finding | Severity | Ruling |
+|---|---|---|
+| ntfy non-2xx counted as delivery: with `redirects(0)` ureq 2.12.1 returns a 3xx as `Ok`, and with redirects on it follows 301/302/303 as a GET, so a 200 from the target also looked delivered (checked in ureq's `unit.rs`) | high | Fixed. The ntfy agent has `redirects(0)` and `publish` requires 200..=299; anything else keeps the entry with class `http_<code>`. Test `ntfy_redirect_is_not_delivery` (302 and 307, with a reachable redirect target proving nothing was followed, then exactly one delivery once ntfy is up) |
+| `Health::record_good` moved the `list_shrunk` baseline on a poll that had a schema reason | medium | Fixed. The baseline moves only on a poll with neither `list_shrunk` nor `schema_changed`. Test `list_shrunk_baseline_holds_through_schema_degraded_polls` |
+| `sigkill_restart_does_not_repeat_delivered_alerts` did not compare state across the restart | medium | Fixed by adding assertions only: `known` (with a device absent from the returning lists), `seeded_at`, `events` and `alerted_at` are equal before and after |
+| No test of an outage and recovery in one process | medium | Fixed. `unifi_outage_and_return_in_one_process_makes_nothing_new` (500s, then a hang, then recovery) asserts `known`, `events`, the outbox and the alert count are unchanged. `unifi_unreachable_makes_nothing_new` is kept as it was |
+| Auth, secrets, locking | none | No findings |
+
+Coordinator finding, high, fixed: ureq strips only `Authorization` on a redirect, so the `dream`
+agent could have forwarded `X-API-KEY` to a redirect target. The `dream` agent now has
+`redirects(0)` and a non-2xx answer is `PollError::Http(code)`. Test
+`dream_redirect_fails_poll_and_does_not_follow` (302 on `rest/user`, 307 on `stat/sta`; the
+target gets no request, the poll fails with `http_302` and `http_307`, nothing changes).
