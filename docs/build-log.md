@@ -14,3 +14,16 @@ Departures from `docs/plan.md`, and failures. Counts only; no client data.
   `stat/sta` alone and `rest/user` values lag. Extra test: `stat_sta_ignores_rest_user_spellings`.
 - `#![allow(dead_code)]` sits at the top of `src/main.rs` while pieces are unwired.
   It must be gone by the end of Step 8.
+
+## Step 2: state and atomic save
+
+- `Core::save` is `save(&self, state: &State)`, not `save(&self)`. Step 3 works on a
+  clone and Step 5 saves a clone before swapping it in, so the save must write the
+  state it is given. `Core::load` takes only the path: there is no timezone here.
+- `Core` holds `path` and `state` only.
+- `State` also defines `Known`, `Event` and `Outbox`, with the spec's saved fields. `Event` uses
+  `kind` in Rust and serializes as `type`; `alerted_at` is omitted unless set.
+- `state_file_holds_no_transient_fields` builds `State` from parsed clients with
+  marker values in `name`, `hostname`, `oui` and `last_seen`, through
+  `Known::from_client`, then checks the saved bytes. `apply` does not exist yet; Step 3's
+  tests cover the same property through it.

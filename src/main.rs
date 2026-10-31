@@ -1,6 +1,13 @@
 #![allow(dead_code)] // pieces are wired up in later steps
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+const DEFAULT_STATE_PATH: &str = "/data/state.json";
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Client {
@@ -86,6 +93,81 @@ fn parse(body: &str, ip_key: &str, net_key: &str) -> Parsed {
         return Err(PollError::AllBadMacs);
     }
     Ok((clients, skipped))
+}
+
+/// What is kept about a known MAC. Names, hostnames, `oui` and `last_seen` are
+/// deliberately not here: they live in memory from the latest good poll.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Known {
+    first_recorded: i64,
+    ip: Option<String>,
+    network: Option<String>,
+    vlan: Option<i64>,
+}
+
+impl Known {
+    fn from_client(c: &Client, now: i64) -> Known {
+        Known { first_recorded: now, ip: c.ip.clone(), network: c.network.clone(), vlan: c.vlan }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Event {
+    at: i64,
+    mac: String,
+    #[serde(rename = "type")]
+    kind: String,
+    from: Option<String>,
+    to: Option<String>,
+    vlan: Option<i64>,
+    /// Only on `new` events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alerted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Outbox {
+    mac: String,
+    queued_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct State {
+    seeded: bool,
+    seeded_at: Option<i64>,
+    known: BTreeMap<String, Known>,
+    events: Vec<Event>,
+    outbox: Vec<Outbox>,
+}
+
+struct Core {
+    path: PathBuf,
+    state: State,
+}
+
+impl Core {
+    fn load(path: PathBuf) -> Result<Self, String> {
+        let state = match fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b)
+                // Refuse to start: a blank state would silently forget every known device.
+                .map_err(|e| format!("{} is corrupt: {e}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
+            Err(e) => return Err(format!("read {}: {e}", path.display())),
+        };
+        Ok(Core { path, state })
+    }
+
+    /// Writes `state`, not `self.state`, so a caller can save a clone and swap it in
+    /// only on success. Write, fsync, rename, fsync the directory: a crash leaves the
+    /// old file or the new one, never half of one.
+    fn save(&self, state: &State) -> std::io::Result<()> {
+        let tmp = self.path.with_extension("tmp");
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&serde_json::to_vec(state)?)?;
+        f.sync_all()?;
+        fs::rename(&tmp, &self.path)?;
+        fs::File::open(self.path.parent().unwrap_or(Path::new(".")))?.sync_all()
+    }
 }
 
 fn main() {}
@@ -183,5 +265,70 @@ mod tests {
     #[test]
     fn all_bad_macs_fails() {
         assert_eq!(parse_list(&body(r#"[{"mac":"x"},{"name":"y"}]"#)), Err(PollError::AllBadMacs));
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("netalertr-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d.join("state.json")
+    }
+
+    #[test]
+    fn missing_file_starts_unseeded() {
+        let c = Core::load(scratch("missing")).unwrap();
+        assert_eq!(c.state, State::default());
+        assert!(!c.state.seeded);
+    }
+
+    #[test]
+    fn corrupt_file_refuses_to_start() {
+        let p = scratch("corrupt");
+        fs::write(&p, b"{not json").unwrap();
+        let e = Core::load(p.clone()).err().expect("must refuse");
+        assert!(e.contains("corrupt"), "{e}");
+        assert_eq!(fs::read(&p).unwrap(), b"{not json", "file left untouched");
+    }
+
+    #[test]
+    fn save_then_load_round_trips() {
+        let p = scratch("roundtrip");
+        let mut st = State { seeded: true, seeded_at: Some(1000), ..Default::default() };
+        st.known.insert("02:00:00:00:00:01".into(), Known {
+            first_recorded: 1000, ip: Some("192.0.2.5".into()), network: Some("lan".into()), vlan: Some(107),
+        });
+        st.known.insert("02:00:00:00:00:02".into(), Known::default());
+        st.events.push(Event {
+            at: 1100, mac: "02:00:00:00:00:01".into(), kind: "new".into(), alerted_at: Some(1105), ..Default::default()
+        });
+        st.events.push(Event {
+            at: 1200, mac: "02:00:00:00:00:01".into(), kind: "ip_changed".into(),
+            from: Some("192.0.2.5".into()), to: Some("192.0.2.6".into()), ..Default::default()
+        });
+        st.outbox.push(Outbox { mac: "02:00:00:00:00:02".into(), queued_at: 1300 });
+        let core = Core { path: p.clone(), state: State::default() };
+        core.save(&st).unwrap();
+        assert_eq!(Core::load(p.clone()).unwrap().state, st);
+        assert!(!p.with_extension("tmp").exists(), "temp file renamed away");
+    }
+
+    #[test]
+    fn state_file_holds_no_transient_fields() {
+        let b = r#"{"meta":{"rc":"ok"},"data":[{"mac":"02:00:00:00:00:01","name":"MARK-NAME-1","hostname":"MARK-HOST-2",
+            "oui":"MARK-OUI-3","last_seen":987654321,"first_seen":100,"last_ip":"192.0.2.5",
+            "last_connection_network_name":"lan"}]}"#;
+        let (clients, _) = parse_list(b).unwrap();
+        let mut st = State { seeded: true, seeded_at: Some(1000), ..Default::default() };
+        for c in &clients {
+            st.known.insert(c.mac.clone(), Known::from_client(c, 1000));
+        }
+        st.outbox.push(Outbox { mac: clients[0].mac.clone(), queued_at: 1000 });
+        let p = scratch("transient");
+        Core { path: p.clone(), state: State::default() }.save(&st).unwrap();
+        let bytes = String::from_utf8(fs::read(&p).unwrap()).unwrap();
+        for m in ["MARK-NAME-1", "MARK-HOST-2", "MARK-OUI-3", "987654321"] {
+            assert!(!bytes.contains(m), "{m} leaked into the state file");
+        }
+        assert!(bytes.contains("192.0.2.5"), "sanity: stored values are present");
     }
 }
