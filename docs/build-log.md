@@ -231,3 +231,10 @@ timestamps in the assumed format. Corrections to the compare:
   cannot read a tmpfs (tested), so the copy comes out through `exec cat`.
 - Departure: the expected network names live in the stack's `.env`, not a constant, so
   they stay out of a repo meant to go public.
+
+## Baseline, 2026-10-31
+
+Seeded 58 MACs, 0 events, empty outbox, clients on all four networks. The compare found
+2 NetAlertX MACs missing, both UniFi hardware rather than clients. The owner chose to
+excuse them over polling `stat/device`; the spec records it. The list is in the stack's
+`.env`, `NETALERTR_EXCUSED_MACS`, so no real MAC enters this repo.

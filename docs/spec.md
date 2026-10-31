@@ -11,8 +11,9 @@ event log, and answers agents over a read-only API. It replaces NetAlertX
 `oui`, a randomized-MAC flag, and `GET /`, `/devices`, `/devices/{mac}`,
 `/events`, `/health`.
 
-**Out:** web UI, online/offline status and down alerts, scanners, API writes, and
-device fields not listed here. Names are read from `dream` and never edited or
+**Out:** web UI, online/offline status and down alerts, scanners, API writes,
+UniFi network hardware (switches, APs, `dream`'s own ports), which is not in either
+client list, and device fields not listed here. Names are read from `dream` and never edited or
 stored here.
 
 **Callers:** agents on `sys76` and `homelab`, not `kennel`.
@@ -98,7 +99,7 @@ unseeded.
 A short but valid list would still seed, and each client it left out would then
 raise a false alert when it returned. That costs noise, not a missed device. So the
 deployment checks the baseline right after seeding: `netalertr_compare.py` must show
-no NetAlertX MAC missing, and the store must hold clients from all four VLANs.
+no NetAlertX MAC missing beyond the named exceptions, and the store must hold clients from all four VLANs.
 
 ### Events
 
@@ -252,7 +253,9 @@ Both services alert to `homelab-alerts`, told apart by title. `netalertr_compare
 in the stack, read-only and modelled on `reminders_compare.py`, prints:
 
 - every MAC in NetAlertX's device table, read through a WAL-safe copy, missing from
-  `netalertr`. NetAlertX's own interface MAC is the expected exception;
+  `netalertr`. NetAlertX's own interface MAC and the network hardware listed in the
+  stack's `.env` are the expected exceptions, each named when excused. Excusing hardware
+  was the owner's decision on 2026-10-31: new hardware does not alert from `netalertr`;
 - every device NetAlertX added after the seed time without a `new` event here;
 - every `new` event here unknown to NetAlertX, for explanation;
 - every `new` event without `alerted_at`, and the outbox size;
