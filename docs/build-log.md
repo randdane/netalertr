@@ -90,3 +90,25 @@ Test `new_mac_ignores_vlan_from_rest_user`. No existing test relied on the old b
 |---|---|---|
 | A failed ack save resent the alert on every drain with no crash, beyond the spec's single repeat | medium | Fixed with in-memory pending acks, settled at the start of each drain. Test `ack_save_failure_sends_once_across_failures_and_recovery`. A poll's `commit` while acks are pending keeps them and sends nothing: `commit_during_pending_acks_keeps_them_and_sends_nothing` |
 | Order of save and send | none | No defects, verified by reading `drain` and `commit`: a send follows only a saved MAC (`commit` saves before the swap and drain reads the swapped state), and the entry leaves the outbox only after the ack save |
+
+## Step 6: health
+
+- The plan's `health(now)` is `Core::health(&self, now)`, since the counts come from the state
+  and the rest from `Core.health`, a `Health` struct of in-memory facts. `Core::commit` and
+  `Core::drain` update `store_failed` themselves, so no caller can forget to: a failed save sets
+  it, any attempted save that works clears it, and a commit with nothing to save touches nothing.
+  `Drained.store_failed` is kept as well.
+- The poll code in Step 8 must call `Health::record_good(users, stas, skipped, now)` or
+  `Health::record_error(&err)`, and set `health.started_at` from the clock at start. It defaults to 0.
+- `PollError` gained `Http(u16)`, `Timeout` and `Network`, all carrying no text. `last_error`
+  is one of `not_json`, `bad_rc`, `empty_list`, `all_bad_macs`, `http_<code>`, `timeout`, `network`.
+  A good poll clears it.
+- `list_shrunk`: the highest count restarts at each healthy poll, so a slow decline (each poll
+  at least half of the one before) never flags; 58, 20, 20 flags both 20s. Exactly half is healthy.
+- `events_capped` is the only reason that leaves the status `ok` and the code 200; it still
+  appears in `reasons`.
+- Counts: `known_macs`, `rest_user_clients`, `stat_sta_clients`, `skipped_records` (both lists),
+  `coverage` (`rest_user` and `stat_sta`, a count per field), `outbox_size`,
+  `outbox_oldest_age_secs` (null when empty), `events_kept`. Before a first good poll the
+  client and coverage counts are 0.
+- `schema_changed:<field>` uses `last_ip` for `rest/user`'s IP and `ip` for `stat/sta`'s.

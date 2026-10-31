@@ -28,6 +28,9 @@ enum PollError {
     BadRc,
     Empty,
     AllBadMacs,
+    Http(u16),
+    Timeout,
+    Network,
 }
 
 /// Lowercased MAC if it is six colon-separated hex pairs.
@@ -146,6 +149,7 @@ struct Core {
     /// (mac, accepted_at) for alerts ntfy accepted but whose ack save failed. In memory
     /// only: a restart loses them, which is the spec's one accepted repeat.
     acks: Vec<(String, i64)>,
+    health: Health,
 }
 
 /// Directory holding `path`; a bare filename's parent is `Some("")`, which means ".".
@@ -158,7 +162,7 @@ fn parent_dir(path: &Path) -> &Path {
 
 impl Core {
     fn new(path: PathBuf, state: State) -> Core {
-        Core { path, state, acks: Vec::new() }
+        Core { path, state, acks: Vec::new(), health: Health::default() }
     }
 
     fn load(path: PathBuf) -> Result<Self, String> {
@@ -381,10 +385,13 @@ impl Core {
     /// Saves `changed.state` when it differs, then swaps it in. On a failed save the
     /// in-memory state stays as it was.
     fn commit(&mut self, changed: Changed) -> std::io::Result<()> {
-        if changed.changed {
-            self.save(&changed.state)?;
-            self.state = changed.state;
+        if !changed.changed {
+            return Ok(());
         }
+        let r = self.save(&changed.state);
+        self.health.note_save(true, r.is_ok());
+        r?;
+        self.state = changed.state;
         Ok(())
     }
 
@@ -400,7 +407,9 @@ impl Core {
             for (mac, at) in &self.acks {
                 ack(&mut next, mac, *at);
             }
-            if self.save(&next).is_err() {
+            let r = self.save(&next);
+            self.health.note_save(true, r.is_ok());
+            if r.is_err() {
                 out.store_failed = true;
                 return out;
             }
@@ -414,7 +423,9 @@ impl Core {
             }
             let mut next = self.state.clone();
             ack(&mut next, &entry.mac, now);
-            match self.save(&next) {
+            let r = self.save(&next);
+            self.health.note_save(true, r.is_ok());
+            match r {
                 Ok(()) => {
                     self.state = next;
                     out.sent += 1;
@@ -427,6 +438,141 @@ impl Core {
             }
         }
         out
+    }
+}
+
+const STALE_SECS: i64 = 30 * 60;
+const STUCK_SECS: i64 = 60 * 60;
+
+const USER_FIELDS: [&str; 7] = ["name", "hostname", "oui", "first_seen", "last_seen", "last_ip", "network"];
+const STA_FIELDS: [&str; 7] = ["name", "hostname", "oui", "last_seen", "ip", "network", "vlan"];
+
+/// In-memory facts for `/health`. Counts and class names only, never client data.
+#[derive(Debug, Default)]
+struct Health {
+    /// Set by `run`; the stale clock restarts with the process.
+    started_at: i64,
+    last_good_poll: Option<i64>,
+    last_error: Option<String>,
+    store_failed: bool,
+    /// Highest `rest/user` count since the last healthy poll.
+    high: usize,
+    shrunk: bool,
+    users: usize,
+    stas: usize,
+    skipped: usize,
+    users_cov: BTreeMap<&'static str, usize>,
+    stas_cov: BTreeMap<&'static str, usize>,
+    schema: Vec<String>,
+}
+
+/// A fixed class name for a failed poll, so `last_error` cannot carry a secret.
+fn error_class(e: &PollError) -> String {
+    match e {
+        PollError::NotJson => "not_json".into(),
+        PollError::BadRc => "bad_rc".into(),
+        PollError::Empty => "empty_list".into(),
+        PollError::AllBadMacs => "all_bad_macs".into(),
+        PollError::Http(c) => format!("http_{c}"),
+        PollError::Timeout => "timeout".into(),
+        PollError::Network => "network".into(),
+    }
+}
+
+/// Whether `c` has a value for the named field; `last_ip` is `ip` read from `rest/user`.
+fn has(c: &Client, f: &str) -> bool {
+    match f {
+        "name" => c.name.is_some(),
+        "hostname" => c.hostname.is_some(),
+        "oui" => c.oui.is_some(),
+        "first_seen" => c.first_seen.is_some(),
+        "last_seen" => c.last_seen.is_some(),
+        "ip" | "last_ip" => c.ip.is_some(),
+        "network" => c.network.is_some(),
+        "vlan" => c.vlan.is_some(),
+        _ => false,
+    }
+}
+
+impl Health {
+    fn record_good(&mut self, users: &[Client], stas: &[Client], skipped: usize, now: i64) {
+        let n = users.len();
+        // Latches: while the count stays under half of the highest, that highest is kept.
+        self.shrunk = self.high > 0 && n * 2 < self.high;
+        if !self.shrunk {
+            self.high = n;
+        }
+        let cov = |list: &[Client], fields: [&'static str; 7]| fields.map(|f| (f, list.iter().filter(|c| has(c, f)).count()));
+        self.users_cov = cov(users, USER_FIELDS).into_iter().collect();
+        self.stas_cov = cov(stas, STA_FIELDS).into_iter().collect();
+        self.schema = ["oui", "last_ip"]
+            .iter()
+            .filter(|f| n > 0 && self.users_cov[**f] == 0)
+            .chain(["ip", "network"].iter().filter(|f| !stas.is_empty() && self.stas_cov[**f] == 0))
+            .map(|f| format!("schema_changed:{f}"))
+            .collect();
+        (self.users, self.stas, self.skipped) = (n, stas.len(), skipped);
+        self.last_good_poll = Some(now);
+        self.last_error = None;
+    }
+
+    fn record_error(&mut self, e: &PollError) {
+        self.last_error = Some(error_class(e));
+    }
+
+    /// A save was attempted; `ok` says whether it worked. Unattempted saves change nothing.
+    fn note_save(&mut self, attempted: bool, ok: bool) {
+        if attempted {
+            self.store_failed = !ok;
+        }
+    }
+}
+
+impl Core {
+    fn health(&self, now: i64) -> (u16, Value) {
+        let h = &self.health;
+        let st = &self.state;
+        let since_start = now - h.started_at;
+        let mut reasons: Vec<String> = vec![];
+        if !st.seeded && since_start > STALE_SECS {
+            reasons.push("seeding".into());
+        } else if st.seeded && now - h.started_at.max(h.last_good_poll.unwrap_or(0)) > STALE_SECS {
+            reasons.push("stale".into());
+        }
+        if h.shrunk {
+            reasons.push("list_shrunk".into());
+        }
+        reasons.extend(h.schema.iter().cloned());
+        let oldest = st.outbox.iter().map(|o| now - o.queued_at).max();
+        if oldest.is_some_and(|a| a > STUCK_SECS) {
+            reasons.push("alerts_stuck".into());
+        }
+        if h.store_failed {
+            reasons.push("store_failed".into());
+        }
+        // Reported, but not an outage.
+        let capped = st.events.len() >= EVENT_CAP;
+        let degraded = !reasons.is_empty();
+        if capped {
+            reasons.push("events_capped".into());
+        }
+        let body = serde_json::json!({
+            "status": if degraded { "degraded" } else { "ok" },
+            "reasons": reasons,
+            "last_good_poll": h.last_good_poll,
+            "last_error": h.last_error,
+            "counts": {
+                "known_macs": st.known.len(),
+                "rest_user_clients": h.users,
+                "stat_sta_clients": h.stas,
+                "skipped_records": h.skipped,
+                "coverage": { "rest_user": h.users_cov, "stat_sta": h.stas_cov },
+                "outbox_size": st.outbox.len(),
+                "outbox_oldest_age_secs": oldest,
+                "events_kept": st.events.len(),
+            },
+        });
+        (if degraded { 503 } else { 200 }, body)
     }
 }
 
@@ -1132,5 +1278,282 @@ mod tests {
         assert!(c.state.outbox.is_empty() && c.acks.is_empty());
         let by_mac = |m: &str| c.state.events.iter().find(|e| e.mac == m && e.kind == "new").unwrap().alerted_at;
         assert_eq!((by_mac(B), by_mac(C)), (Some(NOW + 60), Some(NOW + 200)));
+    }
+
+    // ---- health ----
+
+    fn many(n: usize, f: impl Fn(&mut Client)) -> Vec<Client> {
+        (0..n)
+            .map(|i| {
+                let mut c = Client {
+                    mac: format!("02:00:00:00:{:02x}:{:02x}", i / 256, i % 256),
+                    name: Some("test-device".into()),
+                    hostname: Some("test-host".into()),
+                    oui: Some("Acme".into()),
+                    first_seen: Some(1),
+                    last_seen: Some(2),
+                    ip: Some("192.0.2.5".into()),
+                    network: Some("lan".into()),
+                    vlan: Some(1),
+                };
+                f(&mut c);
+                c
+            })
+            .collect()
+    }
+
+    fn hcore(seeded: bool) -> Core {
+        Core::new(PathBuf::new(), State { seeded, seeded_at: seeded.then_some(0), ..Default::default() })
+    }
+
+    fn good(c: &mut Core, users: usize, now: i64) {
+        c.health.record_good(&many(users, |_| {}), &many(3, |_| {}), 0, now);
+    }
+
+    fn reasons(v: &Value) -> Vec<&str> {
+        v["reasons"].as_array().unwrap().iter().map(|r| r.as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn fresh_poll_is_ok() {
+        let mut c = hcore(true);
+        good(&mut c, 10, 1000);
+        let (code, v) = c.health(1100);
+        assert_eq!(code, 200);
+        assert_eq!(v["status"], "ok");
+        assert!(reasons(&v).is_empty());
+        assert_eq!(v["last_good_poll"], 1000);
+        assert!(v["last_error"].is_null());
+    }
+
+    #[test]
+    fn stale_after_30_minutes() {
+        let mut c = hcore(true);
+        good(&mut c, 10, 0);
+        let (code, v) = c.health(1801);
+        assert_eq!(code, 503);
+        assert_eq!(v["status"], "degraded");
+        assert_eq!(reasons(&v), ["stale"]);
+    }
+
+    #[test]
+    fn at_30_minutes_is_not_stale() {
+        let mut c = hcore(true);
+        good(&mut c, 10, 0);
+        assert_eq!(c.health(1800).0, 200);
+    }
+
+    #[test]
+    fn restart_starts_the_stale_clock() {
+        let mut old = hcore(true);
+        good(&mut old, 10, 0);
+        assert_eq!(old.health(5000).0, 503, "the old process would be stale by now");
+        // restart at 5000: no good poll yet, but the clock begins at process start
+        let mut new = hcore(true);
+        new.health.started_at = 5000;
+        assert_eq!(new.health(5000 + 1800).0, 200);
+        let (code, v) = new.health(5000 + 1801);
+        assert_eq!((code, reasons(&v)), (503, vec!["stale"]));
+    }
+
+    #[test]
+    fn seeding_replaces_stale() {
+        let c = hcore(false);
+        assert_eq!(c.health(1800).0, 200, "within 30 minutes of start, unseeded is fine");
+        let (code, v) = c.health(1801);
+        assert_eq!(code, 503);
+        assert_eq!(reasons(&v), ["seeding"], "seeding replaces stale");
+    }
+
+    #[test]
+    fn list_shrunk_latches_against_highest_count() {
+        let mut c = hcore(true);
+        good(&mut c, 58, 0);
+        assert_eq!(c.health(10).0, 200);
+        good(&mut c, 20, 300);
+        let (code, v) = c.health(310);
+        assert_eq!((code, reasons(&v)), (503, vec!["list_shrunk"]));
+        good(&mut c, 20, 600);
+        let (code, v) = c.health(610);
+        assert_eq!((code, reasons(&v)), (503, vec!["list_shrunk"]), "20 is still under half of 58");
+    }
+
+    #[test]
+    fn list_shrunk_clears_when_recovered() {
+        let mut c = hcore(true);
+        good(&mut c, 58, 0);
+        good(&mut c, 20, 300);
+        assert_eq!(c.health(310).0, 503);
+        good(&mut c, 29, 600); // exactly half is not under half
+        let (code, v) = c.health(610);
+        assert_eq!((code, reasons(&v)), (200, vec![]));
+        // the window restarted at 29: a drop to 14 is under half of 29
+        good(&mut c, 14, 900);
+        assert_eq!(c.health(910).0, 503);
+    }
+
+    #[test]
+    fn schema_changed_names_the_field() {
+        for field in ["oui", "last_ip", "ip", "network"] {
+            let mut c = hcore(true);
+            let empty = |f: &str| {
+                let f = f.to_string();
+                move |c: &mut Client| match f.as_str() {
+                    "oui" => c.oui = None,
+                    "last_ip" | "ip" => c.ip = None,
+                    _ => c.network = None,
+                }
+            };
+            let (users, stas) = match field {
+                "oui" | "last_ip" => (many(5, empty(field)), many(3, |_| {})),
+                _ => (many(5, |_| {}), many(3, empty(field))),
+            };
+            c.health.record_good(&users, &stas, 0, 100);
+            let (code, v) = c.health(110);
+            assert_eq!(code, 503, "{field}");
+            assert_eq!(reasons(&v), [format!("schema_changed:{field}")], "{field}");
+        }
+    }
+
+    #[test]
+    fn partial_coverage_does_not_degrade() {
+        let mut c = hcore(true);
+        let mut users = many(3, |_| {});
+        users[0].oui = None;
+        c.health.record_good(&users, &many(3, |_| {}), 0, 100);
+        let (code, v) = c.health(110);
+        assert_eq!((code, reasons(&v)), (200, vec![]));
+        assert_eq!(v["counts"]["coverage"]["rest_user"]["oui"], 2);
+    }
+
+    #[test]
+    fn alerts_stuck_after_one_hour() {
+        let mut c = hcore(true);
+        c.state.outbox.push(Outbox { mac: A.into(), queued_at: 0 });
+        good(&mut c, 10, 3600);
+        assert_eq!(c.health(3600).0, 200, "exactly an hour is not stuck");
+        good(&mut c, 10, 3601);
+        let (code, v) = c.health(3601);
+        assert_eq!((code, reasons(&v)), (503, vec!["alerts_stuck"]));
+    }
+
+    #[test]
+    fn store_failed_is_degraded() {
+        // from commit
+        let mut c = file_core("hstore");
+        good(&mut c, 10, NOW);
+        let dir = c.path.parent().unwrap().to_path_buf();
+        fs::remove_dir_all(&dir).unwrap();
+        let r = c.apply(&[cl(A, None, None, None), cl(B, None, None, None)], &[], 0, NOW);
+        assert!(c.commit(r).is_err());
+        let (code, v) = c.health(NOW);
+        assert_eq!((code, reasons(&v)), (503, vec!["store_failed"]));
+        // an unchanged poll saves nothing and clears nothing; a working save clears it
+        let r = c.apply(&[cl(A, None, None, None)], &[], 0, NOW);
+        assert!(!r.changed);
+        c.commit(r).unwrap();
+        assert_eq!(c.health(NOW).0, 503);
+        fs::create_dir_all(&dir).unwrap();
+        let r = c.apply(&[cl(A, None, None, None), cl(B, None, None, None)], &[], 0, NOW);
+        c.commit(r).unwrap();
+        assert_eq!(c.health(NOW).0, 200);
+        // from drain
+        fs::remove_dir_all(&dir).unwrap();
+        let mut sent = vec![];
+        assert!(drain_with(&mut c, true, &mut sent).store_failed);
+        let (code, v) = c.health(NOW);
+        assert_eq!((code, reasons(&v)), (503, vec!["store_failed"]));
+        fs::create_dir_all(&dir).unwrap();
+        drain_with(&mut c, true, &mut sent);
+        assert_eq!(c.health(NOW).0, 200);
+    }
+
+    #[test]
+    fn events_capped_stays_200() {
+        let mut c = hcore(true);
+        good(&mut c, 10, 100);
+        for i in 0..5000 {
+            c.state.events.push(Event { at: i, mac: A.into(), kind: "ip_changed".into(), ..Default::default() });
+        }
+        let (code, v) = c.health(110);
+        assert_eq!(code, 200);
+        assert_eq!(v["status"], "ok");
+        assert_eq!(reasons(&v), ["events_capped"]);
+        assert_eq!(v["counts"]["events_kept"], 5000);
+    }
+
+    #[test]
+    fn health_holds_no_client_data() {
+        let mut c = hcore(true);
+        c.state.known.insert("02:00:00:00:ab:cd".into(), known(Some("192.0.2.222"), Some("MARK-NET"), None));
+        c.state.outbox.push(Outbox { mac: "02:00:00:00:ab:cd".into(), queued_at: 5 });
+        let users = many(4, |c| {
+            c.name = Some("MARK-NAME".into());
+            c.hostname = Some("MARK-HOST".into());
+            c.oui = Some("MARK-OUI".into());
+            c.network = Some("MARK-NET".into());
+            c.ip = Some("192.0.2.222".into());
+        });
+        c.health.record_good(&users, &many(2, |_| {}), 1, 100);
+        c.health.record_error(&PollError::Http(401));
+        let text = c.health(110).1.to_string();
+        for m in ["MARK-", "192.0.2.", "02:00:00:00:", "test-device", "Acme"] {
+            assert!(!text.contains(m), "{m} found in {text}");
+        }
+    }
+
+    #[test]
+    fn last_error_is_a_fixed_class() {
+        let cases = [
+            (PollError::NotJson, "not_json"),
+            (PollError::BadRc, "bad_rc"),
+            (PollError::Empty, "empty_list"),
+            (PollError::AllBadMacs, "all_bad_macs"),
+            (PollError::Http(401), "http_401"),
+            (PollError::Timeout, "timeout"),
+            (PollError::Network, "network"),
+        ];
+        for (e, class) in cases {
+            let mut c = hcore(true);
+            c.health.record_error(&e);
+            assert_eq!(c.health(10).1["last_error"], class);
+        }
+        // a good poll clears it
+        let mut c = hcore(true);
+        c.health.record_error(&PollError::Timeout);
+        good(&mut c, 5, 20);
+        assert!(c.health(30).1["last_error"].is_null());
+    }
+
+    #[test]
+    fn health_has_every_count_field() {
+        let mut c = hcore(true);
+        c.state.known.insert(A.into(), known(None, None, None));
+        c.state.outbox.push(Outbox { mac: A.into(), queued_at: 40 });
+        c.health.record_good(&many(5, |_| {}), &many(3, |_| {}), 2, 100);
+        let (_, v) = c.health(100);
+        let keys = |v: &Value| {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        assert_eq!(keys(&v), ["counts", "last_error", "last_good_poll", "reasons", "status"]);
+        let n = &v["counts"];
+        assert_eq!(
+            keys(n),
+            ["coverage", "events_kept", "known_macs", "outbox_oldest_age_secs", "outbox_size", "rest_user_clients", "skipped_records", "stat_sta_clients"]
+        );
+        assert_eq!(
+            (n["known_macs"].clone(), n["rest_user_clients"].clone(), n["stat_sta_clients"].clone(), n["skipped_records"].clone()),
+            (1.into(), 5.into(), 3.into(), 2.into())
+        );
+        assert_eq!((n["outbox_size"].clone(), n["outbox_oldest_age_secs"].clone(), n["events_kept"].clone()), (1.into(), 60.into(), 0.into()));
+        assert_eq!(keys(&n["coverage"]), ["rest_user", "stat_sta"]);
+        assert_eq!(keys(&n["coverage"]["rest_user"]), ["first_seen", "hostname", "last_ip", "last_seen", "name", "network", "oui"]);
+        assert_eq!(keys(&n["coverage"]["stat_sta"]), ["hostname", "ip", "last_seen", "name", "network", "oui", "vlan"]);
+        assert_eq!(n["coverage"]["rest_user"]["oui"], 5);
+        // empty outbox: no oldest age
+        c.state.outbox.clear();
+        assert!(c.health(100).1["counts"]["outbox_oldest_age_secs"].is_null());
     }
 }
