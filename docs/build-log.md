@@ -63,3 +63,24 @@ Test `new_mac_ignores_vlan_from_rest_user`. No existing test relied on the old b
 - A device no longer on `dream` shows stored `ip`, `network` and `vlan`; name, hostname, vendor,
   `first_seen` and `last_seen` are null. `first_seen` is never our own `first_recorded`.
 - The list endpoint's `as_of` and the 503 rule belong to Step 7.
+
+## Step 5: alert delivery
+
+- `build_alert(mac, &Known, Option<&Snapshot>) -> Alert { title, body }` and
+  `Core::drain(snap, now, send) -> Drained { sent, store_failed }`. The plan gives `drain(send_fn)`;
+  the snapshot and `now` are parameters because the text comes from the snapshot and
+  `alerted_at` needs a time. `store_failed` is returned, not held in `Core`, so existing
+  `Core` literals stay as they are; Step 6/8 fold it into the health state.
+- Added `Core::commit(Changed)`: saves the clone when `changed`, then swaps it in; on a
+  failed save the state is untouched. The poll path is `apply`, `commit`, then `drain`, so a
+  send can only follow a successful save of the new MAC.
+- `drain` stops at the first refusal (the rest would fail the same way, each costing a
+  timeout) and at the first failed ack save.
+- **A failed ack save can repeat the alert on every drain.** ntfy has accepted the
+  message, but the save failed, so the in-memory state keeps the entry and the next drain
+  (every 60 s) sends it again, for as long as saves keep failing. That is more than the
+  spec's one repeat after a crash. It ends when a save works. Not mitigated, since the
+  spec says the entry is kept; the repeat is bounded by a disk fault that `store_failed`
+  reports. Extra test `ack_save_failure_repeats_until_save_works` records this behaviour.
+- Crash windows are tested by restoring an earlier saved file and reloading; the binary has
+  no fault-injection code. Save failures are made by removing the state directory.

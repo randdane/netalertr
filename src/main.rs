@@ -331,6 +331,78 @@ fn device_json(mac: &str, k: &Known, snap: &Snapshot) -> Value {
     })
 }
 
+struct Alert {
+    title: String,
+    body: String,
+}
+
+/// Built at send time, so names never reach the disk. Uses the latest snapshot, or the
+/// stored IP and network when no poll has succeeded since the restart.
+fn build_alert(mac: &str, k: &Known, snap: Option<&Snapshot>) -> Alert {
+    let c = snap.and_then(|s| s.devices.get(mac)).cloned().unwrap_or_default();
+    let ip = c.ip.or_else(|| k.ip.clone());
+    let network = c.network.or_else(|| k.network.clone());
+    let f = |v: Option<String>| v.unwrap_or_else(|| "unknown".into());
+    let body = format!(
+        "MAC: {mac}\nName: {}\nVendor: {}\nIP: {}\nNetwork: {}\nRandomized: {}",
+        f(c.name.or(c.hostname)),
+        f(c.oui),
+        f(ip),
+        f(network),
+        if is_randomized(mac) { "yes" } else { "no" },
+    );
+    Alert { title: "netalertr: new device".into(), body }
+}
+
+/// What one `drain` pass did.
+#[derive(Debug, PartialEq)]
+struct Drained {
+    sent: usize,
+    /// The last save in this pass failed.
+    store_failed: bool,
+}
+
+impl Core {
+    /// Saves `changed.state` when it differs, then swaps it in. On a failed save the
+    /// in-memory state stays as it was.
+    fn commit(&mut self, changed: Changed) -> std::io::Result<()> {
+        if changed.changed {
+            self.save(&changed.state)?;
+            self.state = changed.state;
+        }
+        Ok(())
+    }
+
+    /// For each outbox entry, in order: send; on acceptance clone the state, remove the
+    /// entry and set `alerted_at`; save the clone; swap it in. Stops at the first refusal
+    /// or failed save.
+    fn drain(&mut self, snap: Option<&Snapshot>, now: i64, send: &mut dyn FnMut(&Alert) -> bool) -> Drained {
+        let mut out = Drained { sent: 0, store_failed: false };
+        for entry in self.state.outbox.clone() {
+            let k = self.state.known.get(&entry.mac).cloned().unwrap_or_default();
+            if !send(&build_alert(&entry.mac, &k, snap)) {
+                break;
+            }
+            let mut next = self.state.clone();
+            next.outbox.retain(|o| o != &entry);
+            if let Some(e) = next.events.iter_mut().rev().find(|e| e.kind == "new" && e.mac == entry.mac && e.alerted_at.is_none()) {
+                e.alerted_at = Some(now);
+            }
+            match self.save(&next) {
+                Ok(()) => {
+                    self.state = next;
+                    out.sent += 1;
+                }
+                Err(_) => {
+                    out.store_failed = true;
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
 fn main() {}
 
 #[cfg(test)]
@@ -838,5 +910,164 @@ mod tests {
             assert_eq!(keys, FIELDS, "{mac}");
             assert_eq!(d["mac"], mac);
         }
+    }
+
+    /// A core backed by a real file, already holding A.
+    fn file_core(name: &str) -> Core {
+        let mut c = Core::load(scratch(name)).unwrap();
+        let mut st = State { seeded: true, seeded_at: Some(1000), ..Default::default() };
+        st.known.insert(A.into(), known(Some("192.0.2.1"), Some("lan"), Some(1)));
+        c.save(&st).unwrap();
+        c.state = st;
+        c
+    }
+
+    /// Learns B as a new device and commits it, leaving one outbox entry.
+    fn learn_b(c: &mut Core) {
+        let r = c.apply(&[cl(A, None, None, None), cl(B, Some("192.0.2.2"), Some("lan"), None)], &[], 0, NOW);
+        c.commit(r).unwrap();
+        assert_eq!(c.state.outbox.len(), 1);
+    }
+
+    fn drain_with(c: &mut Core, accept: bool, sent: &mut Vec<String>) -> Drained {
+        c.drain(None, NOW + 60, &mut |a: &Alert| {
+            sent.push(a.body.clone());
+            accept
+        })
+    }
+
+    #[test]
+    fn refused_alert_stays_in_outbox() {
+        let mut c = file_core("refused");
+        learn_b(&mut c);
+        let mut sent = vec![];
+        let d = drain_with(&mut c, false, &mut sent);
+        assert_eq!((sent.len(), d.sent, d.store_failed), (1, 0, false));
+        assert_eq!(c.state.outbox.len(), 1);
+        assert_eq!(c.state.events[0].alerted_at, None);
+        assert_eq!(Core::load(c.path.clone()).unwrap().state.outbox.len(), 1, "still on disk");
+    }
+
+    #[test]
+    fn accepted_alert_sets_alerted_at_and_empties_outbox() {
+        let mut c = file_core("accepted");
+        learn_b(&mut c);
+        let mut sent = vec![];
+        let d = drain_with(&mut c, true, &mut sent);
+        assert_eq!((sent.len(), d.sent, d.store_failed), (1, 1, false));
+        assert!(c.state.outbox.is_empty());
+        assert_eq!(c.state.events[0].alerted_at, Some(NOW + 60));
+        assert_eq!(Core::load(c.path.clone()).unwrap().state, c.state, "saved");
+        assert_eq!(drain_with(&mut c, true, &mut sent).sent, 0);
+        assert_eq!(sent.len(), 1, "nothing left to send");
+    }
+
+    #[test]
+    fn save_failure_sends_nothing() {
+        let mut c = file_core("savefail");
+        fs::remove_dir_all(c.path.parent().unwrap()).unwrap();
+        let r = c.apply(&[cl(B, None, None, None)], &[], 0, NOW);
+        assert!(r.changed);
+        assert!(c.commit(r).is_err());
+        assert!(!c.state.known.contains_key(B), "in-memory state stays as it was");
+        assert!(c.state.outbox.is_empty());
+        let mut sent = vec![];
+        drain_with(&mut c, true, &mut sent);
+        assert!(sent.is_empty(), "no send without a saved MAC");
+    }
+
+    #[test]
+    fn alert_body_has_fields_and_randomized_flag() {
+        let mut dev = full(A);
+        dev.vlan = None;
+        let snap = merge_lists(&[dev, full("00:00:00:00:00:04")], &[], NOW);
+        let a = build_alert(A, &known(Some("192.0.2.1"), None, None), Some(&snap));
+        for want in [A, "test-device", "Acme", "192.0.2.5", "lan", "Randomized: yes"] {
+            assert!(a.body.contains(want), "{want} missing from {}", a.body);
+        }
+        assert!(!a.body.contains("192.0.2.1"), "snapshot wins over stored");
+        let b = build_alert("00:00:00:00:00:04", &known(None, None, None), Some(&snap));
+        assert!(b.body.contains("Randomized: no"));
+        // hostname stands in for a missing name
+        let mut h = full(B);
+        h.name = None;
+        let a = build_alert(B, &known(None, None, None), Some(&merge_lists(&[h], &[], NOW)));
+        assert!(a.body.contains("test-host"));
+    }
+
+    #[test]
+    fn alert_without_snapshot_uses_stored_values_and_unknown() {
+        let a = build_alert(B, &known(Some("192.0.2.2"), Some("iot"), None), None);
+        assert!(a.body.contains("192.0.2.2") && a.body.contains("iot") && a.body.contains(B));
+        assert!(a.body.contains("Name: unknown") && a.body.contains("Vendor: unknown"), "{}", a.body);
+        let a = build_alert(B, &known(None, None, None), None);
+        assert!(a.body.contains("IP: unknown") && a.body.contains("Network: unknown"), "{}", a.body);
+    }
+
+    #[test]
+    fn alert_title_names_netalertr() {
+        assert!(build_alert(B, &known(None, None, None), None).title.contains("netalertr"));
+    }
+
+    #[test]
+    fn reload_from_before_ack_save_sends_again_once() {
+        let mut c = file_core("beforeack");
+        learn_b(&mut c);
+        let before_ack = fs::read(&c.path).unwrap();
+        let mut sent = vec![];
+        assert_eq!(drain_with(&mut c, true, &mut sent).sent, 1);
+        // crash: ntfy accepted, but the ack save never reached the disk
+        fs::write(&c.path, before_ack).unwrap();
+        let mut c = Core::load(c.path.clone()).unwrap();
+        assert_eq!(drain_with(&mut c, true, &mut sent).sent, 1);
+        assert_eq!(sent.len(), 2, "one repeat");
+        assert_eq!(drain_with(&mut c, true, &mut sent).sent, 0);
+        assert_eq!(sent.len(), 2, "and only one");
+    }
+
+    #[test]
+    fn reload_from_before_first_save_finds_mac_and_alerts() {
+        let c = file_core("beforefirst"); // the file on disk knows A only
+        let mut c = Core::load(c.path.clone()).unwrap();
+        let lists = [cl(A, None, None, None), cl(B, None, None, None)];
+        // a first run crashed before saving B; after the restart the next poll finds it
+        let r = c.apply(&lists, &[], 0, NOW);
+        c.commit(r).unwrap();
+        let mut sent = vec![];
+        assert_eq!(drain_with(&mut c, true, &mut sent).sent, 1);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains(B));
+    }
+
+    #[test]
+    fn ack_save_failure_keeps_entry_and_reports_store_failed() {
+        let mut c = file_core("ackfail");
+        learn_b(&mut c);
+        fs::remove_dir_all(c.path.parent().unwrap()).unwrap(); // the next save fails
+        let mut sent = vec![];
+        let d = drain_with(&mut c, true, &mut sent);
+        assert_eq!((sent.len(), d.sent, d.store_failed), (1, 0, true));
+        assert_eq!(c.state.outbox.len(), 1, "entry kept");
+        assert_eq!(c.state.events[0].alerted_at, None);
+    }
+
+    #[test]
+    fn ack_save_failure_repeats_until_save_works() {
+        // Characterises a known limit: ntfy accepted, so every drain while the save keeps
+        // failing sends the same alert again. Recorded in docs/build-log.md.
+        let mut c = file_core("ackrepeat");
+        learn_b(&mut c);
+        let dir = c.path.parent().unwrap().to_path_buf();
+        let saved = fs::read(&c.path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let mut sent = vec![];
+        drain_with(&mut c, true, &mut sent);
+        drain_with(&mut c, true, &mut sent);
+        assert_eq!(sent.len(), 2);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&c.path, saved).unwrap();
+        let d = drain_with(&mut c, true, &mut sent);
+        assert_eq!((d.sent, d.store_failed, sent.len()), (1, false, 3));
+        assert!(c.state.outbox.is_empty());
     }
 }
