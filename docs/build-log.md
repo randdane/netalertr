@@ -52,3 +52,14 @@ Departures from `docs/plan.md`, and failures. Counts only; no client data.
 Coordinator finding, fixed: `merged()` took a new MAC's VLAN from `rest/user` as a
 fallback, but the spec says `rest/user` has no VLAN. It now comes from `stat/sta` only.
 Test `new_mac_ignores_vlan_from_rest_user`. No existing test relied on the old behaviour.
+
+## Step 4: snapshot and device view
+
+- `merge_lists(users, stas, as_of) -> Snapshot` and `device_json(mac, &Known, &Snapshot)`.
+  The snapshot holds the merged clients, the set of active MACs and `as_of`. Merging is per
+  field: any value `stat/sta` has replaces `rest/user`'s, and what it lacks stays.
+- `last_seen_approx` is `!active`, so a device no longer on `dream` (whose `last_seen` is
+  null) reports `true`. The spec says only "any other is labelled approximate".
+- A device no longer on `dream` shows stored `ip`, `network` and `vlan`; name, hostname, vendor,
+  `first_seen` and `last_seen` are null. `first_seen` is never our own `first_recorded`.
+- The list endpoint's `as_of` and the 503 rule belong to Step 7.

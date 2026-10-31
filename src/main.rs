@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -274,6 +274,61 @@ fn merged(u: Option<&Client>, t: Option<&Client>, now: i64) -> Known {
         network: pick(|c| c.network.clone()),
         vlan: t.and_then(|c| c.vlan), // rest/user has no VLAN
     }
+}
+
+/// The latest good poll, in memory only: both lists merged, `stat/sta` winning.
+#[derive(Debug, Clone, Default)]
+struct Snapshot {
+    as_of: i64,
+    devices: BTreeMap<String, Client>,
+    /// MACs listed by `stat/sta`.
+    active: BTreeSet<String>,
+}
+
+fn merge_lists(users: &[Client], stas: &[Client], as_of: i64) -> Snapshot {
+    let mut devices: BTreeMap<String, Client> = users.iter().map(|u| (u.mac.clone(), u.clone())).collect();
+    let mut active = BTreeSet::new();
+    for t in stas {
+        active.insert(t.mac.clone());
+        let d = devices.entry(t.mac.clone()).or_insert_with(|| Client { mac: t.mac.clone(), ..Default::default() });
+        // Every value stat/sta has replaces rest/user's; what it lacks stays.
+        let t = t.clone();
+        d.name = t.name.or(d.name.take());
+        d.hostname = t.hostname.or(d.hostname.take());
+        d.oui = t.oui.or(d.oui.take());
+        d.first_seen = t.first_seen.or(d.first_seen);
+        d.last_seen = t.last_seen.or(d.last_seen);
+        d.ip = t.ip.or(d.ip.take());
+        d.network = t.network.or(d.network.take());
+        d.vlan = t.vlan.or(d.vlan);
+    }
+    Snapshot { as_of, devices, active }
+}
+
+/// One device as the API shows it. A MAC absent from the snapshot is `on_dream: false`
+/// and shows only its stored values.
+fn device_json(mac: &str, k: &Known, snap: &Snapshot) -> Value {
+    let active = snap.active.contains(mac);
+    // Not on dream: stored ip, network and vlan; every other value is unknown.
+    let (c, on_dream) = match snap.devices.get(mac) {
+        Some(c) => (c.clone(), true),
+        None => (Client { ip: k.ip.clone(), network: k.network.clone(), vlan: k.vlan, ..Default::default() }, false),
+    };
+    serde_json::json!({
+        "mac": mac,
+        "name": c.name,
+        "hostname": c.hostname,
+        "vendor": c.oui,
+        "ip": c.ip,
+        "network": c.network,
+        "vlan": c.vlan,
+        "first_seen": c.first_seen,
+        "last_seen": c.last_seen,
+        "last_seen_approx": !active,
+        "randomized": is_randomized(mac),
+        "active": active,
+        "on_dream": on_dream,
+    })
 }
 
 fn main() {}
@@ -688,5 +743,100 @@ mod tests {
         assert_eq!(r.state.events[0].vlan, None);
         let r = core.apply(&[cl(B, None, None, Some(9))], &[cl(B, Some("192.0.2.2"), Some("lan"), None)], 0, NOW);
         assert_eq!(r.state.known[B].vlan, None, "stat/sta says nothing, rest/user's VLAN is still not used");
+    }
+
+    fn full(mac: &str) -> Client {
+        Client {
+            mac: mac.into(),
+            name: Some("test-device".into()),
+            hostname: Some("test-host".into()),
+            oui: Some("Acme".into()),
+            first_seen: Some(100),
+            last_seen: Some(200),
+            ip: Some("192.0.2.5".into()),
+            network: Some("lan".into()),
+            vlan: None,
+        }
+    }
+
+    const FIELDS: [&str; 13] = [
+        "active", "first_seen", "hostname", "ip", "last_seen", "last_seen_approx", "mac", "name",
+        "network", "on_dream", "randomized", "vendor", "vlan",
+    ];
+
+    #[test]
+    fn stat_sta_wins_for_active_clients() {
+        let user = full(A);
+        let sta = Client {
+            mac: A.into(), ip: Some("192.0.2.77".into()), network: Some("iot".into()), vlan: Some(107),
+            last_seen: Some(9000), ..Default::default()
+        };
+        let snap = merge_lists(&[user], &[sta], 9100);
+        let d = &snap.devices[A];
+        assert_eq!((d.ip.as_deref(), d.network.as_deref(), d.vlan, d.last_seen), (Some("192.0.2.77"), Some("iot"), Some(107), Some(9000)));
+        // what stat/sta does not say still comes from rest/user
+        assert_eq!((d.name.as_deref(), d.oui.as_deref(), d.first_seen), (Some("test-device"), Some("Acme"), Some(100)));
+        assert!(snap.active.contains(A));
+        assert_eq!(snap.as_of, 9100);
+    }
+
+    #[test]
+    fn offline_last_seen_is_approx() {
+        let snap = merge_lists(&[full(A)], &[full(B)], NOW);
+        let d = device_json(A, &known(None, None, None), &snap);
+        assert_eq!((d["active"].clone(), d["last_seen_approx"].clone(), d["last_seen"].clone()), (false.into(), true.into(), 200.into()));
+    }
+
+    #[test]
+    fn active_last_seen_is_not_approx() {
+        let snap = merge_lists(&[full(A)], &[full(A)], NOW);
+        let d = device_json(A, &known(None, None, None), &snap);
+        assert_eq!((d["active"].clone(), d["last_seen_approx"].clone()), (true.into(), false.into()));
+    }
+
+    #[test]
+    fn mac_no_longer_on_dream_has_stored_values_only() {
+        let snap = merge_lists(&[full(B)], &[], NOW);
+        let k = known(Some("192.0.2.1"), Some("lan"), Some(1));
+        let d = device_json(A, &k, &snap);
+        assert_eq!(d["on_dream"], false);
+        assert_eq!(d["active"], false);
+        assert_eq!((d["ip"].clone(), d["network"].clone(), d["vlan"].clone()), ("192.0.2.1".into(), "lan".into(), 1.into()));
+        for f in ["name", "hostname", "vendor", "first_seen", "last_seen"] {
+            assert!(d[f].is_null(), "{f} must be null");
+        }
+        assert_eq!(d["last_seen_approx"], true, "anything not active is approximate");
+        assert_eq!(d["randomized"], true, "A is locally administered");
+    }
+
+    #[test]
+    fn empty_oui_gives_null_vendor() {
+        let (users, _) = parse_list(&body(&format!(r#"[{{"mac":"{A}","oui":""}},{{"mac":"{B}","oui":"Acme"}}]"#))).unwrap();
+        let snap = merge_lists(&users, &[], NOW);
+        assert!(device_json(A, &known(None, None, None), &snap)["vendor"].is_null());
+        assert_eq!(device_json(B, &known(None, None, None), &snap)["vendor"], "Acme");
+    }
+
+    #[test]
+    fn first_seen_comes_from_dream_or_is_null() {
+        let mut c = full(A);
+        c.first_seen = None;
+        let snap = merge_lists(&[c, full(B)], &[], NOW);
+        let k = Known { first_recorded: 555, ..Default::default() };
+        assert!(device_json(A, &k, &snap)["first_seen"].is_null(), "our own first_recorded is not dream's value");
+        assert_eq!(device_json(B, &k, &snap)["first_seen"], 100);
+    }
+
+    #[test]
+    fn device_json_has_exactly_the_spec_fields() {
+        let snap = merge_lists(&[full(A), full(B)], &[full(A)], NOW);
+        let k = known(Some("192.0.2.1"), None, None);
+        for mac in [A /* active */, B /* offline */, C /* no longer listed */] {
+            let d = device_json(mac, &k, &snap);
+            let mut keys: Vec<&str> = d.as_object().unwrap().keys().map(String::as_str).collect();
+            keys.sort();
+            assert_eq!(keys, FIELDS, "{mac}");
+            assert_eq!(d["mac"], mac);
+        }
     }
 }
