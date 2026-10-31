@@ -6,6 +6,9 @@ x-homelab:
   exposure: lan
   data: replaceable
   purpose: Alerts on each new device MAC seen by the router, and answers agents over a read-only API
+  prerequisites: >-
+    Built on the laptop and copied by netalertr-deploy.sh, which also fills .env; the
+    image is not in a registry. The UniFi key must be the view-only one.
   description: Small Rust service replacing NetAlertX; polls the router, alerts through ntfy
 
 services:
