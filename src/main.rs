@@ -1,11 +1,12 @@
-#![allow(dead_code)] // pieces are wired up in later steps
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const DEFAULT_STATE_PATH: &str = "/data/state.json";
 
@@ -109,6 +110,7 @@ struct Known {
 }
 
 impl Known {
+    #[cfg(test)]
     fn from_client(c: &Client, now: i64) -> Known {
         Known { first_recorded: now, ip: c.ip.clone(), network: c.network.clone(), vlan: c.vlan }
     }
@@ -378,6 +380,7 @@ fn ack(st: &mut State, mac: &str, at: i64) {
 }
 
 /// What one `drain` pass did.
+#[cfg(test)]
 #[derive(Debug, PartialEq)]
 struct Drained {
     sent: usize,
@@ -399,13 +402,11 @@ impl Core {
         Ok(())
     }
 
-    /// For each outbox entry, in order: send; on acceptance clone the state, remove the
-    /// entry and set `alerted_at`; save the clone; swap it in. Stops at the first refusal
-    /// or failed save.
-    fn drain(&mut self, snap: Option<&Snapshot>, now: i64, send: &mut dyn FnMut(&Alert) -> bool) -> Drained {
-        let mut out = Drained { sent: 0, store_failed: false };
-        // First settle acks that ntfy accepted earlier but that could not be saved: sending
-        // those entries again would repeat an alert with no crash to excuse it.
+    /// First half of a drain, cheap enough to run under the lock: settles acks that ntfy
+    /// accepted earlier but that could not be saved (sending those again would repeat an
+    /// alert with no crash to excuse it), then builds every waiting alert. `Err` means the
+    /// settling save failed, so nothing may be sent.
+    fn begin_drain(&mut self, snap: Option<&Snapshot>) -> Result<Vec<(Outbox, Alert)>, ()> {
         if !self.acks.is_empty() {
             let mut next = self.state.clone();
             for (mac, at) in &self.acks {
@@ -414,31 +415,57 @@ impl Core {
             let r = self.save(&next);
             self.health.note_save(true, r.is_ok());
             if r.is_err() {
-                out.store_failed = true;
-                return out;
+                return Err(());
             }
             self.state = next;
             self.acks.clear();
         }
-        for entry in self.state.outbox.clone() {
-            let k = self.state.known.get(&entry.mac).cloned().unwrap_or_default();
-            if !send(&build_alert(&entry.mac, &k, snap)) {
+        Ok(self
+            .state
+            .outbox
+            .iter()
+            .map(|e| {
+                let k = self.state.known.get(&e.mac).cloned().unwrap_or_default();
+                (e.clone(), build_alert(&e.mac, &k, snap))
+            })
+            .collect())
+    }
+
+    /// Second half, after ntfy accepted `entry`: clone the *current* state (a poll may have
+    /// committed since `begin_drain`), remove the entry and set `alerted_at`, save the
+    /// clone, swap it in. A failed save is remembered in `acks` so it is never sent again.
+    /// Returns whether the save worked.
+    fn settle(&mut self, entry: &Outbox, now: i64) -> bool {
+        let mut next = self.state.clone();
+        ack(&mut next, &entry.mac, now);
+        let r = self.save(&next);
+        self.health.note_save(true, r.is_ok());
+        if r.is_ok() {
+            self.state = next;
+        } else {
+            self.acks.push((entry.mac.clone(), now));
+        }
+        r.is_ok()
+    }
+
+    /// The whole drain in one call, for tests; the service runs the two halves with the
+    /// sends outside its lock. Stops at the first refusal or failed save.
+    #[cfg(test)]
+    fn drain(&mut self, snap: Option<&Snapshot>, now: i64, send: &mut dyn FnMut(&Alert) -> bool) -> Drained {
+        let mut out = Drained { sent: 0, store_failed: false };
+        let Ok(batch) = self.begin_drain(snap) else {
+            out.store_failed = true;
+            return out;
+        };
+        for (entry, alert) in batch {
+            if !send(&alert) {
                 break;
             }
-            let mut next = self.state.clone();
-            ack(&mut next, &entry.mac, now);
-            let r = self.save(&next);
-            self.health.note_save(true, r.is_ok());
-            match r {
-                Ok(()) => {
-                    self.state = next;
-                    out.sent += 1;
-                }
-                Err(_) => {
-                    self.acks.push((entry.mac, now));
-                    out.store_failed = true;
-                    break;
-                }
+            if self.settle(&entry, now) {
+                out.sent += 1;
+            } else {
+                out.store_failed = true;
+                break;
             }
         }
         out
@@ -677,7 +704,260 @@ fn route(method: &str, url: &str, auth: Option<&str>, core: &Core, now: i64) -> 
     }
 }
 
-fn main() {}
+// ---- the service ----
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme, crypto};
+
+/// Accepts any certificate from `dream`, which presents its own. Used on the `dream` agent
+/// only; the ntfy agent is a plain one.
+#[derive(Debug)]
+struct NoVerify(Arc<crypto::CryptoProvider>);
+
+impl ServerCertVerifier for NoVerify {
+    fn verify_server_cert(&self, _: &CertificateDer, _: &[CertificateDer], _: &ServerName, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        crypto::verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
+    }
+    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        crypto::verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+struct Config {
+    unifi_url: String,
+    unifi_key: String,
+    ntfy_url: String,
+    ntfy_topic: String,
+    ntfy_token: String,
+    poll_secs: u64,
+    drain_secs: u64,
+}
+
+fn env(name: &str) -> Result<String, String> {
+    std::env::var(name).map_err(|_| format!("{name} is not set"))
+}
+
+fn env_secs(name: &str, default: u64) -> Result<u64, String> {
+    match std::env::var(name) {
+        Err(_) => Ok(default),
+        Ok(v) => v.parse().ok().filter(|n| *n > 0).ok_or(format!("{name} must be a positive number")),
+    }
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn is_timeout(t: &ureq::Transport) -> bool {
+    let mut e: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(t);
+    while let Some(err) = e {
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            if matches!(io.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
+                return true;
+            }
+        }
+        e = err.source();
+    }
+    false
+}
+
+fn classify(e: ureq::Error) -> PollError {
+    match e {
+        ureq::Error::Status(code, _) => PollError::Http(code),
+        ureq::Error::Transport(t) if is_timeout(&t) => PollError::Timeout,
+        ureq::Error::Transport(_) => PollError::Network,
+    }
+}
+
+fn fetch(cfg: &Config, agent: &ureq::Agent, path: &str, parse: fn(&str) -> Parsed) -> Parsed {
+    let resp = agent
+        .get(&format!("{}{path}", cfg.unifi_url))
+        .set("X-API-KEY", &cfg.unifi_key)
+        .call()
+        .map_err(classify)?;
+    let body = resp.into_string().map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => PollError::Timeout,
+        _ => PollError::Network,
+    })?;
+    parse(&body)
+}
+
+/// One poll. The fetches run with no lock held; the lock is taken only to apply and save.
+/// A failed poll records its class and changes nothing else.
+fn poll(cfg: &Config, agent: &ureq::Agent, core: &Mutex<Core>, wake: &Sender<()>) {
+    let fetched = fetch(cfg, agent, "/api/s/default/rest/user", parse_list)
+        .and_then(|u| fetch(cfg, agent, "/api/s/default/stat/sta", parse_sta).map(|s| (u, s)));
+    let ((users, su), (stas, ss)) = match fetched {
+        Ok(v) => v,
+        Err(e) => {
+            core.lock().unwrap().health.record_error(&e);
+            return eprintln!("poll failed: {}", error_class(&e));
+        }
+    };
+    let t = now();
+    let mut c = core.lock().unwrap();
+    let r = c.apply(&users, &stas, su + ss, t);
+    if c.commit(r).is_err() {
+        eprintln!("save state failed");
+    }
+    c.snapshot = Some(merge_lists(&users, &stas, t));
+    c.health.record_good(&users, &stas, su + ss, t);
+    if !c.state.outbox.is_empty() {
+        let _ = wake.send(());
+    }
+}
+
+/// A short, fixed description of why ntfy did not take the message.
+fn publish(cfg: &Config, agent: &ureq::Agent, a: &Alert) -> Result<(), String> {
+    agent
+        .post(&format!("{}/", cfg.ntfy_url))
+        .set("Authorization", &format!("Bearer {}", cfg.ntfy_token))
+        // The text goes in the body: a name with non-ASCII characters cannot go in a header.
+        .send_json(serde_json::json!({
+            "topic": cfg.ntfy_topic, "title": a.title, "message": a.body, "priority": 4,
+        }))
+        .map(|_| ())
+        .map_err(|e| match e {
+            ureq::Error::Status(code, _) => format!("http_{code}"),
+            ureq::Error::Transport(t) if is_timeout(&t) => "timeout".into(),
+            ureq::Error::Transport(_) => "network".into(),
+        })
+}
+
+/// Two short locked steps around the network sends: `begin_drain` under the lock, every send
+/// with no lock held, then `settle` under the lock again. The lock is also what keeps a
+/// poll's commit and a drain's ack from overwriting each other: each works on the current
+/// state, never on a copy taken before the other ran.
+fn drain(cfg: &Config, agent: &ureq::Agent, core: &Mutex<Core>) {
+    let batch = {
+        let mut c = core.lock().unwrap();
+        let snap = c.snapshot.clone();
+        c.begin_drain(snap.as_ref())
+    };
+    let Ok(batch) = batch else {
+        return eprintln!("save state failed");
+    };
+    for (entry, alert) in batch {
+        if let Err(class) = publish(cfg, agent, &alert) {
+            return eprintln!("ntfy send failed: {class}");
+        }
+        if !core.lock().unwrap().settle(&entry, now()) {
+            return eprintln!("save state failed");
+        }
+    }
+}
+
+fn serve(port: &str, core: Arc<Mutex<Core>>) -> Result<(), String> {
+    let server = tiny_http::Server::http(format!("0.0.0.0:{port}")).map_err(|e| e.to_string())?;
+    for req in server.incoming_requests() {
+        let auth = req.headers().iter().find(|h| h.field.equiv("Authorization")).map(|h| h.value.to_string());
+        let (code, ct, body) = route(req.method().as_str(), req.url(), auth.as_deref(), &core.lock().unwrap(), now());
+        let mut resp = tiny_http::Response::from_string(body).with_status_code(code);
+        if let Ok(h) = tiny_http::Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()) {
+            resp.add_header(h);
+        }
+        let _ = req.respond(resp);
+    }
+    Ok(())
+}
+
+/// Asks the local service and prints one line. Exit code 0 only for a 200.
+fn healthcheck() -> i32 {
+    let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
+    let token = std::env::var("API_TOKEN").unwrap_or_default();
+    let reasons = |r: ureq::Response| -> String {
+        let v: Value = r.into_json().unwrap_or_default();
+        let list: Vec<&str> = v["reasons"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        list.join(",")
+    };
+    let asked = ureq::get(&format!("http://127.0.0.1:{port}/health"))
+        .set("Authorization", &format!("Bearer {token}"))
+        .timeout(Duration::from_secs(2))
+        .call();
+    match asked {
+        Ok(r) => {
+            let why = reasons(r);
+            println!("{}", if why.is_empty() { "ok".into() } else { format!("ok: {why}") });
+            0
+        }
+        Err(ureq::Error::Status(503, r)) => {
+            println!("degraded: {}", reasons(r));
+            1
+        }
+        Err(ureq::Error::Status(code, _)) => {
+            println!("could not ask: http_{code}");
+            1
+        }
+        Err(_) => {
+            println!("could not ask: no answer");
+            1
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
+    let cfg = Arc::new(Config {
+        unifi_url: env("UNIFI_URL")?.trim_end_matches('/').to_string(),
+        unifi_key: env("UNIFI_API_KEY")?,
+        ntfy_url: env("NTFY_URL")?.trim_end_matches('/').to_string(),
+        ntfy_topic: env("NTFY_TOPIC")?,
+        ntfy_token: env("NTFY_TOKEN")?,
+        poll_secs: env_secs("POLL_SECS", 300)?,
+        drain_secs: env_secs("DRAIN_SECS", 60)?,
+    });
+    let api_token = env("API_TOKEN")?;
+    let http_timeout = Duration::from_secs(env_secs("HTTP_TIMEOUT_SECS", 15)?);
+    let path = PathBuf::from(std::env::var("STATE_PATH").unwrap_or_else(|_| DEFAULT_STATE_PATH.into()));
+    let mut c = Core::load(path)?;
+    c.api_token = api_token;
+    c.health.started_at = now();
+    let core = Arc::new(Mutex::new(c));
+
+    // Verification is off for `dream` only (it presents its own certificate); ntfy gets a plain agent.
+    let provider = Arc::new(crypto::ring::default_provider());
+    let tls = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
+        .with_no_client_auth();
+    let dream = ureq::AgentBuilder::new().tls_config(Arc::new(tls)).timeout(http_timeout).build();
+    let ntfy = ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).build();
+
+    let (wake, woken): (Sender<()>, Receiver<()>) = std::sync::mpsc::channel();
+    // Polls at start, then every POLL_SECS.
+    let (c, s) = (core.clone(), cfg.clone());
+    std::thread::spawn(move || loop {
+        poll(&s, &dream, &c, &wake);
+        std::thread::sleep(Duration::from_secs(s.poll_secs));
+    });
+    // Drains at once (so waiting alerts go out without `dream`), then on a timer or a wake.
+    let (c, s) = (core.clone(), cfg.clone());
+    std::thread::spawn(move || loop {
+        drain(&s, &ntfy, &c);
+        let _ = woken.recv_timeout(Duration::from_secs(s.drain_secs));
+    });
+    eprintln!("netalertr listening on port {port}");
+    serve(&port, core)
+}
+
+fn main() {
+    if std::env::args().any(|a| a == "--healthcheck") {
+        std::process::exit(healthcheck());
+    }
+    if let Err(e) = run() {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
 
 #[cfg(test)]
 mod tests {

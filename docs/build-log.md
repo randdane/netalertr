@@ -132,3 +132,44 @@ Test `new_mac_ignores_vlan_from_rest_user`. No existing test relied on the old b
 - `since` must be digits only and fit an `i64`; `""`, `-5`, `1.5`, `" 5"` and overflow are 400.
 - Error bodies are fixed `{"error": "<class>"}` strings; nothing from the request is echoed.
 - A `new` event always shows `alerted_at` (null until alerted); other events omit it.
+
+## Step 8: wire it up
+
+- `#![allow(dead_code)]` is gone. `Drained` and `Core::drain` are now `#[cfg(test)]`, as is
+  `Known::from_client`: the service runs the two halves of a drain itself, and the tests
+  keep the one-call form.
+- **Locking.** One `Arc<Mutex<Core>>`, never held across network I/O. A poll fetches both
+  endpoints with no lock, then locks to apply, commit and set the snapshot. A drain is
+  `begin_drain` under the lock (settles pending acks, builds the alert texts), every ntfy send
+  with no lock, then `settle` under the lock again for each accepted entry. The HTTP handler
+  locks only to run `route`, which does no I/O. So a stalled ntfy or `dream` cannot block `/health`.
+- **No lost update.** Every state change (a poll's commit, a drain's ack) clones and saves the
+  *current* state under the lock, never a copy taken earlier, so neither can overwrite the other.
+  Between `begin_drain` and `settle` a poll may add new outbox entries; `settle` removes only
+  the entry it sent. There is one poll thread and one drain thread, so no entry is sent twice
+  concurrently.
+- `Core::drain` was split into `begin_drain(snap)` and `settle(entry, now)`; behaviour and all
+  earlier drain tests are unchanged. The drain thread wakes early after a poll that leaves an
+  outbox entry, and otherwise runs every `DRAIN_SECS`; its first pass runs at once.
+- A failed poll records only its class (`Health::record_error`); a good poll sets the snapshot
+  and `record_good`, even if its save failed (then `store_failed` shows and nothing is sent).
+- ntfy: a plain `ureq` agent with a 15 s timeout, `Authorization: Bearer`, and the text in the
+  JSON body (priority 4), so a non-ASCII name never touches a header. `NoVerify` is on the `dream`
+  agent only, whose timeout is `HTTP_TIMEOUT_SECS`.
+- Logs carry fixed classes only: `poll failed: <class>`, `ntfy send failed: <class>`,
+  `save state failed`, and the startup line. No MAC, name, address or token is logged.
+  `no_token_in_logs_or_state` checks the three tokens and client data.
+- `--healthcheck` prints one line (`ok`, `ok: events_capped`, `degraded: <reasons>`, or
+  `could not ask: ...`) and exits 0 only on a 200.
+- The HTTP server handles requests one at a time, as in the precedent.
+- Timeouts are classed by walking the error's source chain for an `io::Error` of kind
+  `TimedOut` or `WouldBlock`; proved by `hanging_dream_times_out_and_changes_nothing`.
+- `tests/restart.rs`: fake `dream` and ntfy share one `tiny_http` server (a thread per request,
+  so a hanging one does not stall the rest). "dream unreachable" is `127.0.0.1:1`, which refuses
+  connections and cannot be taken by another test. `unifi_unreachable_makes_nothing_new` restarts
+  the service against the live fake for the "returns with the same list" half, since a
+  connection-refused fake cannot come back inside one process. Waiting-alert fixtures are queued
+  just now, since an entry over an hour old would report `alerts_stuck`.
+- Flakiness: the service's own port is picked then released, so under load another test could
+  take it and the service would exit at once. `start` now retries on a new port. After that, 18
+  runs of the end-to-end suite three at a time, and several serial runs, had no failure.
