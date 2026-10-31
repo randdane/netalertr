@@ -145,6 +145,14 @@ struct Core {
     state: State,
 }
 
+/// Directory holding `path`; a bare filename's parent is `Some("")`, which means ".".
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
 impl Core {
     fn load(path: PathBuf) -> Result<Self, String> {
         let state = match fs::read(&path) {
@@ -162,11 +170,13 @@ impl Core {
     /// old file or the new one, never half of one.
     fn save(&self, state: &State) -> std::io::Result<()> {
         let tmp = self.path.with_extension("tmp");
+        // Open the directory first, so a failure here cannot come after the rename.
+        let dir = fs::File::open(parent_dir(&self.path))?;
         let mut f = fs::File::create(&tmp)?;
         f.write_all(&serde_json::to_vec(state)?)?;
         f.sync_all()?;
         fs::rename(&tmp, &self.path)?;
-        fs::File::open(self.path.parent().unwrap_or(Path::new(".")))?.sync_all()
+        dir.sync_all()
     }
 }
 
@@ -230,7 +240,7 @@ impl Core {
             let net_differs = t.network.is_some() && k.network.is_some() && t.network != k.network;
             let vlan_differs = t.vlan.is_some() && k.vlan.is_some() && t.vlan != k.vlan;
             if net_differs || vlan_differs {
-                ev("network_changed", k.network.clone(), t.network.clone().or(k.network.clone()), t.vlan.or(k.vlan));
+                ev("network_changed", k.network.clone(), t.network.clone().or(k.network.clone()), t.vlan);
             }
             if t.network.is_some() && t.network != k.network {
                 k.network = t.network.clone();
@@ -262,7 +272,7 @@ fn merged(u: Option<&Client>, t: Option<&Client>, now: i64) -> Known {
         first_recorded: now,
         ip: pick(|c| c.ip.clone()),
         network: pick(|c| c.network.clone()),
-        vlan: t.and_then(|c| c.vlan).or_else(|| u.and_then(|c| c.vlan)),
+        vlan: t.and_then(|c| c.vlan), // rest/user has no VLAN
     }
 }
 
@@ -649,5 +659,34 @@ mod tests {
         assert_eq!(r.state.events.len(), 5000);
         assert_eq!(r.state.events[0].at, NOW - 4999, "oldest dropped");
         assert_eq!((r.state.events[4999].kind.as_str(), r.state.events[4999].mac.as_str()), ("new", C));
+    }
+
+    #[test]
+    fn save_to_bare_filename_succeeds() {
+        // Not a real save: that would drop a file in the cwd shared by every test.
+        assert_eq!(parent_dir(Path::new("state.json")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("/data/state.json")), Path::new("/data"));
+        fs::File::open(parent_dir(Path::new("state.json"))).expect("the directory must be openable");
+    }
+
+    #[test]
+    fn network_change_without_vlan_has_null_event_vlan() {
+        let core = seeded(false); // stored vlan is Some(1)
+        let r = core.apply(&[], &sta_a(Some("192.0.2.1"), Some("iot"), None), 0, NOW);
+        assert_eq!(r.state.events.len(), 1);
+        assert_eq!(r.state.events[0].kind, "network_changed");
+        assert_eq!(r.state.events[0].vlan, None, "event carries only the VLAN stat/sta gave");
+        assert_eq!(r.state.known[A].vlan, Some(1), "stored VLAN stays as is");
+        assert_eq!(r.state.known[A].network.as_deref(), Some("iot"));
+    }
+
+    #[test]
+    fn new_mac_ignores_vlan_from_rest_user() {
+        let core = seeded(false);
+        let r = core.apply(&[cl(B, Some("192.0.2.2"), Some("lan"), Some(9))], &[], 0, NOW);
+        assert_eq!(r.state.known[B].vlan, None);
+        assert_eq!(r.state.events[0].vlan, None);
+        let r = core.apply(&[cl(B, None, None, Some(9))], &[cl(B, Some("192.0.2.2"), Some("lan"), None)], 0, NOW);
+        assert_eq!(r.state.known[B].vlan, None, "stat/sta says nothing, rest/user's VLAN is still not used");
     }
 }

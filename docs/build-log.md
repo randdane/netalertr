@@ -40,3 +40,15 @@ Departures from `docs/plan.md`, and failures. Counts only; no client data.
   the VLAN moved) and the new VLAN in `vlan`. A network and VLAN change in one poll is one
   event. Events older than 90 days go; an event exactly 90 days old stays.
 - Extra tests beyond the plan's list: none.
+
+## Codex review, Step 3
+
+| Finding | Severity | Ruling |
+|---|---|---|
+| `Core::save` with a bare filename: its parent is `Some("")`, so the directory open failed after the rename | medium | Fixed. `parent_dir` treats an empty parent as `.`, and the directory is opened before the rename. Test `save_to_bare_filename_succeeds` checks the helper and opens the directory it returns, rather than saving into the shared cwd |
+| `network_changed` event carried `t.vlan.or(k.vlan)`, a stale stored VLAN | medium | Fixed. The event carries only the VLAN `stat/sta` gave; the stored VLAN is unchanged. Test `network_change_without_vlan_has_null_event_vlan` |
+| A path to a false `new` alert or a lost known device | none found | Confirmed by reading `apply`: MACs are never removed, `new` means absent from the store, and an unseeded poll with skipped records changes nothing |
+
+Coordinator finding, fixed: `merged()` took a new MAC's VLAN from `rest/user` as a
+fallback, but the spec says `rest/user` has no VLAN. It now comes from `stat/sta` only.
+Test `new_mac_ignores_vlan_from_rest_user`. No existing test relied on the old behaviour.
