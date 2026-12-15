@@ -113,6 +113,13 @@ def analyse(state, rows, own_mac, excused=frozenset()):
     new_macs = {e["mac"] for e in new}
     seeded_at = state.get("seeded_at")
     na_macs = {m for m, _ in rows}
+    # Known to netalertr at the seed: NetAlertX seeing one later is not a new
+    # device (a missing first_recorded is not "before").
+    baseline = {m for m, k in state["known"].items()
+                if seeded_at is not None and k.get("first_recorded") is not None
+                and k["first_recorded"] <= seeded_at}
+    late = [m for m, t in rows if seeded_at is not None and t is not None and t > seeded_at
+            and m not in new_macs]
     networks = Counter((k.get("network") or "(unknown)") for k in state["known"].values())
     return {
         "na_count": len(rows),
@@ -120,9 +127,8 @@ def analyse(state, rows, own_mac, excused=frozenset()):
         "missing": sorted(na_macs - known - {own_mac} - excused),
         "excused_hardware": sorted((na_macs - known) & excused),
         "own_excused": own_mac is not None and own_mac in na_macs - known,
-        "added_without_new": sorted(m for m, t in rows
-                                    if seeded_at is not None and t is not None and t > seeded_at
-                                    and m not in new_macs),
+        "added_without_new": sorted(m for m in late if m not in baseline),
+        "excused_baseline": sorted(m for m in late if m in baseline),
         "new_unknown_to_na": sorted(new_macs - na_macs),
         "unalerted": sorted(e["mac"] for e in new if not e.get("alerted_at")),
         "outbox": len(state["outbox"]),
@@ -157,6 +163,8 @@ def report(f):
         say("excused: NetAlertX's own interface MAC is not in netalertr")
     for m in f["excused_hardware"]:
         say(f"excused: network hardware, not a client: {m}")
+    for m in f["excused_baseline"]:
+        say(f"excused: in netalertr's baseline, NetAlertX saw it later: {m}")
     for m in f["added_without_new"]:
         say(f"added to NetAlertX after the seed, no new event here: {m}", True)
     for m in f["new_unknown_to_na"]:
@@ -209,6 +217,14 @@ def self_test():
         assert f["unexpected_networks"] == ["guest"] and f["empty_networks"] == []
         lines, fail = report(f)
         assert fail and any("excused" in x for x in lines) and any("unexpected network" in x for x in lines)
+        # Known at the seed, seen later by NetAlertX: excused, not a miss. A
+        # known record without first_recorded still counts as a miss.
+        late = {"seeded": True, "seeded_at": 1000, "outbox": [], "events": [],
+                "known": {"02:00:00:00:00:08": k("lan"),
+                          "02:00:00:00:00:09": {"ip": None, "network": "lan", "vlan": None}}}
+        f = analyse(late, [("02:00:00:00:00:08", 3000), ("02:00:00:00:00:09", 3000)], None)
+        assert f["excused_baseline"] == ["02:00:00:00:00:08"], f
+        assert f["added_without_new"] == ["02:00:00:00:00:09"], f
         # A clean run passes, and the own MAC is not named when it is present.
         clean = {"seeded": True, "seeded_at": 1000, "outbox": [], "events": [],
                  "known": {"02:00:00:00:00:01": k("lan"), "02:00:00:00:00:02": k("iot")}}
